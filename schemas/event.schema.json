@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bpic.local/schemas/run-event-1.json",
+  "title": "BPIC run event (schema_version 1)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "event_id",
+    "run_id",
+    "attempt_id",
+    "site",
+    "kind",
+    "ts_mono_ms",
+    "ts_wall",
+    "payload"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attempt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "site": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "kind": {
+      "enum": [
+        "run_started",
+        "station_state",
+        "command_tx",
+        "command_rx",
+        "measurement",
+        "verdict",
+        "run_finished",
+        "error_raised",
+        "safe_down",
+        "trace_evicted",
+        "storage_refused"
+      ]
+    },
+    "ts_mono_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "monotonic ms; authoritative for ordering"
+    },
+    "ts_wall": {
+      "type": "string",
+      "description": "epoch seconds as string; labeled, never authoritative"
+    },
+    "clock_jump": {
+      "type": "boolean",
+      "default": false
+    },
+    "payload": {
+      "type": "object"
+    },
+    "sdk_version": {
+      "type": "string",
+      "description": "negotiated plugin SDK version (G1); absent until a worker session is open"
+    }
+  }
+}

@@ -1,0 +1,27 @@
+# Handler protocol profile (plan §1, Rev 5 G4). ILLUSTRATIVE ONLY —
+# semantic intent names are not verified wire commands. TDE/Automation must
+# supply direction, byte samples, firmware and timing bounds (X3) before any
+# live enablement. Checksum is limited to: none/sum8/xor8/crc8_ccitt/crc16_ccitt.
+
+# X3: `illustrative` is the default and cannot be removed; `verified` may only
+# be set once TDE/Automation sign the wire contract (direction, byte samples,
+# firmware, timing bounds). A `verified` profile is what lets `encode_live()`
+# transmit; anything else is refused at encode time, not at load time.
+name = "illustrative-handler"
+model = "HD-NX1-001"
+contract_status = "illustrative"
+request_end = "\r\n"
+ack_token = "ACK"
+nack_token = "NACK"
+delimiter = ","
+site_base = 0
+checksum = "crc8_ccitt"
+
+[intents]
+ready = "RDY"
+start = "STA"
+result = "RES"
+sort_ack = "SAK"
+
+[field_order]
+order = ["site", "bin", "verdict"]

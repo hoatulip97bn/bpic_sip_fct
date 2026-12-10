@@ -1,0 +1,8 @@
+[package]
+name = "bpic-cyg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bpic-domain = { workspace = true }
+thiserror = { workspace = true }

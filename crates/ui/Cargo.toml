@@ -1,0 +1,15 @@
+[package]
+name = "bpic-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bpic-domain = { workspace = true }
+bpic-ui-profile = { workspace = true }
+ratatui = { workspace = true }
+unicode-width = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+unicode-width = { workspace = true }

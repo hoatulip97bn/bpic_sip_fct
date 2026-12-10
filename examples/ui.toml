@@ -1,0 +1,27 @@
+# Layout-safe UI profile (plan §4, Rev 5 G5). Presentation-only edits:
+# unknown fields, hidden mandatory columns and over-wide labels are rejected
+# at load; the last approved layout is preserved on invalid edits.
+
+label_cap = 10
+min_width = 80
+
+[[columns]]
+field = "site"
+
+[[columns]]
+field = "state"
+
+[[columns]]
+field = "dut_id"
+priority = 5
+
+[[columns]]
+field = "hbin"
+priority = 5
+
+[[columns]]
+field = "elapsed"
+priority = 1
+
+[[columns]]
+field = "current_test"

@@ -1,0 +1,9 @@
+[package]
+name = "bpic-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bpic-domain = { workspace = true }
+bpic-hal = { workspace = true }
+bpic-cyg = { workspace = true }

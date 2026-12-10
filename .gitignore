@@ -1,0 +1,22 @@
+# Build artifacts (cargo workspace: one shared target dir at the root)
+/target/
+**/*.rs.bk
+
+# Local run artifacts. The CLI's default journal path is relative, so a plain
+# `bpic run` inside this directory drops a journal and its manifest here; they
+# are outputs of a run, never inputs to the repo.
+bpic-journal.jsonl
+*.jsonl.manifest.json
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# NOTE: Cargo.lock is deliberately *not* ignored. `bpic` ships a binary (the
+# station CLI), so the lockfile pins the exact dependency set the station ran
+# with — which is also what the runtime manifest digests depend on for
+# reproducibility. Ignore it only if this workspace ever becomes a pure library.

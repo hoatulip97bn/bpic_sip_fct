@@ -1,0 +1,27 @@
+[package]
+name = "bpic"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "bpic"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bpic-domain = { workspace = true }
+bpic-flow = { workspace = true }
+bpic-runtime = { workspace = true }
+bpic-hal = { workspace = true }
+bpic-cyg = { workspace = true }
+bpic-sim = { workspace = true }
+bpic-station-io = { workspace = true }
+bpic-handler = { workspace = true }
+bpic-plugin-host = { workspace = true }
+bpic-ui-profile = { workspace = true }
+bpic-ui = { workspace = true }
+
+[dev-dependencies]
+serde_yaml = { workspace = true }

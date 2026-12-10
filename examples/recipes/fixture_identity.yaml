@@ -1,0 +1,16 @@
+# Illustrative authoring contract (plan §3) — not an executable production
+# flow. Capability keys are checked by `bpic lint` against the profile.
+recipes:
+  - id: fixture.identity
+    requires: [fixture.identity.read]
+    precondition: deenergized_verified
+    steps:
+      - op: capture
+        capture: fixture_sn
+        operation: fixture.identity.read
+        source: fixture
+      - op: validate
+        validate: fixture_sn
+        rule_ref: station_profile.expected_fixture
+    on_error: hold_station
+    evidence: [site, profile_hash, firmware, raw_response, parsed_identity]
