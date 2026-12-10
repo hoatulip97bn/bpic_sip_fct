@@ -82,6 +82,7 @@ dependencies = [
  "bpic-flow",
  "bpic-hal",
  "bpic-handler",
+ "bpic-mcp",
  "bpic-plugin-host",
  "bpic-runtime",
  "bpic-sim",
@@ -136,6 +137,13 @@ dependencies = [
  "serde_json",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "bpic-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

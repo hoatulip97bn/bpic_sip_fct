@@ -21,6 +21,7 @@ bpic-station-io = { workspace = true }
 bpic-handler = { workspace = true }
 bpic-plugin-host = { workspace = true }
 bpic-ui-profile = { workspace = true }
+bpic-mcp = { workspace = true }
 bpic-ui = { workspace = true }
 
 [dev-dependencies]

@@ -1,0 +1,9 @@
+[package]
+name = "bpic-mcp"
+description = "Model Context Protocol (JSON-RPC over stdio) surface for the BPIC station app. Protocol only: it owns no domain logic and delegates every tool to a ToolProvider the application implements."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Only the wire format: this crate holds no types of its own to derive on.
+serde_json = { workspace = true }

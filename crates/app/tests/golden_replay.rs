@@ -214,6 +214,68 @@ fn durable_run_writes_manifest_preflight_and_trace_accounting() {
 }
 
 #[test]
+fn run_started_is_journaled_before_any_effect_it_causes() {
+    // A run that died before its first station event still has to leave the
+    // record that it began: `run_started` is the first line of every journal,
+    // and it must not carry a DUT identity the run has not read yet.
+    let dir = std::env::temp_dir().join(format!("bpic-run-started-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join("run.jsonl");
+    bpic::durable::write_run(&bpic::durable::RunRequest {
+        run_id: "R-START",
+        mode: "sim",
+        adapter: "cyg",
+        recipe: &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/recipes/fixture_identity.yaml"),
+        handler: None,
+        ui: None,
+        scenario: Scenario::Ok,
+        expected_sn: Some("SIM-FIX-0001"),
+        journal: &journal,
+        buffered: true,
+    })
+    .unwrap();
+
+    let events = bpic_station_io::dedupe(
+        bpic_station_io::Journal::open_buffered(&journal)
+            .unwrap()
+            .replay()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(events[0].kind_tag(), "run_started", "{:#?}", events[0]);
+    assert_eq!(events[0].run_id, "R-START");
+    assert_eq!(events[0].payload["mode"], "sim");
+    assert_eq!(events[0].payload["expected_sn_bound"], true);
+
+    // The identity is not in the opening record, only in the ones after it.
+    let opening = serde_json::to_string(&events[0].payload).unwrap();
+    assert!(!opening.contains("SIM-FIX-0001"), "{opening}");
+    assert!(
+        events
+            .iter()
+            .skip(1)
+            .any(|e| serde_json::to_string(&e.payload)
+                .unwrap()
+                .contains("SIM-FIX-0001")),
+        "the identity must still be recorded once read"
+    );
+
+    // Every kind the journal now contains is a kind the schema publishes.
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../schemas/event.schema.json")).unwrap();
+    let published = schema["properties"]["kind"]["enum"].as_array().unwrap();
+    for e in &events {
+        assert!(
+            published.iter().any(|k| k == e.kind_tag()),
+            "{} is not in the published schema",
+            e.kind_tag()
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn preflight_refuses_before_touching_the_journal() {
     // G2/X1: a missing mount is refused, and the refusal never mkdirs it.
     let missing =

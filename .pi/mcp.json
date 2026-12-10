@@ -1,0 +1,10 @@
+{
+  "$schema": "https://pi.dev/schemas/mcp.schema.json",
+  "mcpServers": {
+    "bpic": {
+      "command": "cargo",
+      "args": ["run", "-q", "-p", "bpic", "--", "mcp"],
+      "description": "BPIC semiconductor test station (R1 offline slice): read-only doctor/lint/handler-check/UI/replay tools plus a simulated durable run. No transmit path exists, so nothing here moves hardware."
+    }
+  }
+}

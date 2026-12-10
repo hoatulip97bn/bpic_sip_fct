@@ -181,6 +181,28 @@ pub fn write_run(req: &RunRequest<'_>) -> Result<RunReport> {
     let mut ev = EventBuilder::new(run_id.to_string(), "A1");
     ev.with_sdk_version(sdk_version.clone());
 
+    // Journal-before-effect: the run is recorded as *started* before anything it
+    // causes happens. Without this record a run that died before its first
+    // station event would leave no evidence that it ever began — which is the
+    // one fact an audit needs durable first. Charged like any other event.
+    //
+    // The fixture serial is deliberately absent: this event precedes the identity
+    // read, and a DUT id must not appear in a record that exists before it is
+    // known (the UI masks it for the same reason).
+    append_charged(
+        &journal,
+        &mut ev,
+        &mut spool,
+        run_id,
+        EventKind::RunStarted,
+        serde_json::json!({
+            "mode": mode,
+            "adapter": adapter,
+            "scenario": format!("{scenario:?}"),
+            "expected_sn_bound": expected_sn.is_some(),
+        }),
+    )?;
+
     for e in &events {
         append_charged(
             &journal,

@@ -2,7 +2,9 @@
 //! R1 offline surface only; no live I/O paths exist yet.
 
 pub mod durable;
+pub mod mcp;
 pub mod session;
+pub mod tools;
 
 /// Capability keys the R1 engine recognizes (flow lint allow-list).
 pub const R1_CAPABILITIES: &[&str] = &["fixture.identity.read", "chip.identity.read"];

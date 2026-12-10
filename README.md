@@ -22,7 +22,8 @@ deliberately unwired (the CLI rejects them).
 | `plugin_host` | SDK↔engine version negotiation and envelope schema gating (G1): reject out-of-range workers before any production event | Process management (X2) |
 | `ui_profile` | Layout-safe profile resolution (G5): deterministic column layout — mandatory fields always visible, priority-desc then declaration-order tie-break; presentation-only | Rendering, widgets, Abort rebind |
 | `ui` | **X4:** Ratatui rendering of the resolver's output — read-only view model, snapshot-tested at fixed sizes, minimal safety screen, DUT-ID masking, every condition also carries text (colour is never the only signal) | Terminal I/O, event loop, keybindings, business rules |
-| `app` | `bpic` CLI: `doctor`, `lint`, `run --mode sim`, `replay`, `diff`, `ui-layout`, `ui-preview`, `handler-check`; and `durable` — the preflight → manifest → journaled-append path shared by the CLI and the tests | Second sequence engine |
+| `app` | `bpic` CLI: `doctor`, `lint`, `run --mode sim`, `replay`, `diff`, `ui-layout`, `ui-preview`, `handler-check`, `mcp`; and `durable` — the preflight → manifest → journaled-append path shared by the CLI, the tests and the MCP tools | Second sequence engine |
+| `mcp` | **Model Context Protocol over stdio** (JSON-RPC 2.0 framing, the serve loop, the shape of a tool description): hands every call to the `ToolProvider` the application supplies | Station logic, journals, verdicts, any domain type |
 
 Also: `schemas/event.schema.json` (SDK contract: `sdk_version`, dual-clock fields,
 `trace_evicted`, `storage_refused`), `examples/recipes/fixture_identity.yaml`,
@@ -33,7 +34,7 @@ X3 sign-off required before live encode), and `crates/app/tests/golden_replay.rs
 ## Build / test
 
 ```sh
-cargo test --workspace          # 103 tests, no network, no I/O outside tempdir
+cargo test --workspace          # 126 tests, no network, no I/O outside tempdir
 cargo run -p bpic -- doctor --profile cyg --read-only
 cargo run -p bpic -- lint examples/recipes/fixture_identity.yaml
 BPIC_EXPECTED_FIXTURE_SN=SIM-FIX-0001 \
@@ -44,6 +45,7 @@ cargo run -p bpic -- diff /tmp/j.jsonl /tmp/j2.jsonl
 cargo run -p bpic -- ui-layout examples/ui.toml --width 80
 cargo run -p bpic -- ui-preview examples/ui.toml --replay /tmp/j.jsonl --width 100 --height 14
 cargo run -p bpic -- handler-check examples/handler.toml
+cargo run -p bpic -- mcp               # serve MCP over stdio (see below)
 ```
 
 ### Durable run path (`app::durable`)
@@ -62,7 +64,11 @@ cargo run -p bpic -- handler-check examples/handler.toml
    and negotiated SDK version, mode, adapter, `sha256` of the recipe/handler/UI
    files as shipped, and the storage evidence. `topology` is `unverified` until
    the R0 station inventory is signed.
-3. **Events (G9)** — every event is charged against the per-run cap; a run
+3. **Events (G9)** — the first line of every journal is a `run_started` event
+   (mode, adapter, scenario, whether an expected SN was bound — never the DUT
+   identity, which the run has not read yet), so a run that died before its
+   first station event still leaves the record that it began. Every event is
+   charged against the per-run cap; a run
    that exceeds it is refused, not silently truncated. Evictions are journaled
    with the victim run and bytes lost; the run `ack`s when its result is durable.
 
@@ -77,6 +83,50 @@ cargo run -p bpic -- run --recipe ... --journal /tmp/bpic-no-such-mount/j.jsonl
 Exit codes are an operator contract and are tested through the real binary
 (`crates/app/tests/cli_exit_codes.rs`): `3` is the storage preflight refusal
 (`durable::exit_code`), `2` is a `diff` divergence, everything else is `1`.
+
+### Agent surface (`bpic mcp`, crate `bpic-mcp`)
+
+`bpic mcp` serves the **Model Context Protocol over stdio** so an agent can drive
+the offline surface without shelling out. One JSON object per line, JSON-RPC 2.0;
+stdout carries protocol frames only, so every diagnostic goes to stderr.
+
+Eleven tools, and the split is the safety property:
+
+| Tool | Writes? | What it does |
+|---|---|---|
+| `station_doctor`, `station_capabilities`, `event_schema` | no | Mode, capabilities, schema versions, exit-code contract |
+| `lint_recipe`, `handler_check` | no | Recipe and handler-profile validation (G4, X3 status is *reported*, never inferred) |
+| `ui_layout`, `ui_preview`, `replay_journal`, `diff_journals` | no | Deterministic layout, headless frame, journal read-back, first divergence |
+| `storage_preflight` | no | Measures whether a journal could be recorded, creating nothing (G2/X1) |
+| `run_sim` | **yes** | The one writing tool: preflight → manifest → journaled events. Annotated `readOnlyHint: false` so a client's permission gate can require confirmation |
+
+There is **no transmit, hold, abort, or calibration tool**, because no such code
+path exists in this build; absence is the guarantee, not a filter. A tool must
+never be added to that table as a one-line change — a live tool needs a preflight
+and a signed handler contract (X3) behind it. Every tool returns the *same text*
+the CLI prints: `app::tools` is the single implementation, so an agent cannot see
+a behaviour the operator does not, and cannot see one the CLI lacks.
+
+Wiring it to a client (this repo ships `.pi/mcp.json` for pi; any MCP client
+takes the same shape):
+
+```json
+{
+  "mcpServers": {
+    "bpic": {
+      "command": "cargo",
+      "args": ["run", "-q", "-p", "bpic", "--", "mcp"],
+      "description": "BPIC test station, offline slice: read-only inspection plus a simulated durable run."
+    }
+  }
+}
+```
+
+Paths are resolved against the server's working directory — set `cwd` in the
+client config. `crates/app/tests/mcp_stdio.rs` drives the real binary over a pipe
+(handshake, tool list, a simulated run read back through `replay_journal`, a
+preflight refusal delivered as a tool error, and stdout purity while a tool
+renders a framed screen).
 
 ## Rev 5 gap → code mapping
 

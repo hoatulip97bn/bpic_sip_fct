@@ -13,6 +13,7 @@ members = [
     "crates/plugin_host",
     "crates/ui_profile",
     "crates/ui",
+    "crates/mcp",
     "crates/app",
 ]
 
@@ -44,3 +45,4 @@ bpic-station-io = { path = "crates/station_io" }
 bpic-handler = { path = "crates/handler" }
 bpic-plugin-host = { path = "crates/plugin_host" }
 bpic-ui-profile = { path = "crates/ui_profile" }
+bpic-mcp = { path = "crates/mcp" }

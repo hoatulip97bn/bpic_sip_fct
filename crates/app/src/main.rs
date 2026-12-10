@@ -1,13 +1,17 @@
 //! One CLI entry point (plan §4). Offline surface: doctor, lint, run --mode
-//! sim, replay, diff, ui-preview, ui-layout, handler-check. No live I/O paths
-//! exist in this binary; production modes are added behind preflight in later
-//! increments. The run itself lives in `durable`, shared with the tests.
+//! sim, replay, diff, ui-preview, ui-layout, handler-check, and `mcp`. No live
+//! I/O paths exist in this binary; production modes are added behind preflight
+//! in later increments.
+//!
+//! This file only parses arguments, prints a [`bpic::tools::Report`], and maps
+//! an [`Outcome`] to an exit status. The work lives in `tools`, which the MCP
+//! server calls too — so an agent cannot see a behaviour the CLI does not have.
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use bpic_station_io::{dedupe, Journal};
+use bpic::tools::{self, Outcome, Report};
 
 #[derive(Parser)]
 #[command(
@@ -89,9 +93,10 @@ enum Cmd {
     },
     /// Validate an editable handler profile (G4); never talks to a handler.
     HandlerCheck { profile: PathBuf },
+    /// Serve the Model Context Protocol over stdio, so an agent can drive the
+    /// offline surface. stdout carries the protocol only.
+    Mcp,
 }
-
-use bpic::{scenario_from, R1_CAPABILITIES};
 
 fn main() {
     if let Err(e) = real_main() {
@@ -105,32 +110,22 @@ fn main() {
 fn real_main() -> bpic_domain::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Mcp => {
+            // stdin/stdout are the protocol. Anything printed here would
+            // corrupt the stream for the client, so diagnostics go to stderr
+            // only (inside the server, and in `main`'s error path).
+            bpic_mcp::serve(
+                &bpic::mcp::Provider,
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            )?;
+            Ok(())
+        }
         Cmd::Doctor {
             profile,
             read_only: _,
-        } => {
-            println!("mode            : offline (R1 slice; no live I/O compiled in)");
-            println!("adapter profile : {profile}");
-            println!("known caps      : {:?}", R1_CAPABILITIES);
-            println!("journal support : jsonl append + replay + dedupe");
-            println!("NOTE: calibration/signature/topology checks require the");
-            println!("      signed station manifest (R0 input) — not yet present.");
-        }
-        Cmd::Lint { recipe, profile: _ } => {
-            let src = std::fs::read_to_string(&recipe)?;
-            let recipes = bpic_flow::compile_yaml(&src)?;
-            let mut bad = 0;
-            for r in &recipes {
-                for d in bpic_flow::lint(r, R1_CAPABILITIES) {
-                    println!("error: {d}");
-                    bad += 1;
-                }
-            }
-            if bad > 0 {
-                std::process::exit(1);
-            }
-            println!("ok: {} recipe(s), 0 diagnostics", recipes.len());
-        }
+        } => finish(tools::doctor(&profile)),
+        Cmd::Lint { recipe, .. } => finish(tools::lint(&recipe)?),
         Cmd::Run {
             mode,
             profile,
@@ -142,175 +137,57 @@ fn real_main() -> bpic_domain::Result<()> {
             ui,
             buffered,
         } => {
-            if mode != "sim" {
-                return Err("only --mode sim exists in R1; no live modes are wired".into());
-            }
-            let scenario = scenario_from(&scenario)?;
-            let recipe_path = recipe.clone();
-            let src = std::fs::read_to_string(&recipe)?;
-            let recipes = bpic_flow::compile_yaml(&src)?;
-            let recipe = recipes
-                .into_iter()
-                .find(|r| r.id == "fixture.identity")
-                .ok_or("recipe file must define 'fixture.identity'")?;
-            if let Some(d) = bpic_flow::lint(&recipe, R1_CAPABILITIES).into_iter().next() {
-                return Err(d.into());
-            }
-
-            // One durable path shared with the integration tests: preflight
-            // (G2/X1), pinned manifest (G1/G7), journaled events under bounded
-            // trace accounting (G9).
+            let scenario = bpic::scenario_from(&scenario)?;
             let expected = std::env::var("BPIC_EXPECTED_FIXTURE_SN").ok();
-            let report = bpic::durable::write_run(&bpic::durable::RunRequest {
+            // One durable path shared with the integration tests and the MCP
+            // server: preflight (G2/X1), pinned manifest (G1/G7), journaled
+            // events under bounded trace accounting (G9).
+            finish(tools::run(&bpic::durable::RunRequest {
                 run_id: &run_id,
                 mode: &mode,
                 adapter: &profile,
-                recipe: &recipe_path,
+                recipe: &recipe,
                 handler: handler.as_deref(),
                 ui: ui.as_deref(),
                 scenario,
                 expected_sn: expected.as_deref(),
                 journal: &journal,
                 buffered,
-            })?;
-            println!(
-                "run {run_id} complete: journal at {}",
-                report.journal.display()
-            );
-            println!(
-                "manifest: {} (sdk {}, topology {})",
-                report.manifest.display(),
-                report.sdk_version,
-                report.topology
-            );
-            println!(
-                "journal durable: {} (fsync {})",
-                report.durable,
-                if report.durable {
-                    "on"
-                } else {
-                    "OFF - replay/debug only"
-                }
-            );
-            println!(
-                "trace spool: {}/{} bytes accounted",
-                report.trace_used, report.trace_quota
-            );
-            println!("final state: {:?}", report.state);
+            })?)
         }
-        Cmd::Replay { journal } => {
-            let j = Journal::open_buffered(journal)?;
-            let events = dedupe(j.replay()?)?;
-            for e in &events {
-                println!(
-                    "{} site={} {} {}",
-                    e.event_id,
-                    e.site,
-                    e.kind_tag(),
-                    serde_json::to_string(&e.payload)?
-                );
-            }
-            println!("-- {} events", events.len());
-        }
-        Cmd::UiLayout { profile, width } => {
-            let src = std::fs::read_to_string(&profile)?;
-            let p = bpic_ui_profile::UiProfile::from_toml_str(&src)?;
-            let layout = p.layout_for(width);
-            println!("width {} : fits_minimum={}", width, layout.fits_minimum);
-            println!("visible: {}", layout.visible.join(", "));
-            if !layout.hidden.is_empty() {
-                println!("details: {}", layout.hidden.join(", "));
-            }
-            if !layout.fits_minimum {
-                println!("NOTE: below minimum supported layout — operator view shows the minimal safety/resize screen (plan §4)");
-            }
-        }
+        Cmd::Replay { journal } => finish(tools::replay(&journal)?),
+        Cmd::Diff { a, b } => finish(tools::diff(&a, &b)?),
+        Cmd::UiLayout { profile, width } => finish(tools::ui_layout(&profile, width)?),
         Cmd::UiPreview {
             profile,
             replay,
             width,
             height,
-        } => {
-            let src = std::fs::read_to_string(&profile)?;
-            let p = bpic_ui_profile::UiProfile::from_toml_str(&src)?;
-            // Derived from the journal when given; otherwise an empty view.
-            // Nothing here energizes or transmits (plan §4).
-            let view = match replay {
-                Some(path) => {
-                    let events = dedupe(Journal::open_buffered(path)?.replay()?)?;
-                    bpic_ui::view::from_events(&events)
-                }
-                None => bpic_ui::RunView::default(),
-            };
-            for line in bpic_ui::render_lines(&view, &p, width, height) {
-                println!("{line}");
-            }
-        }
-        Cmd::HandlerCheck { profile } => {
-            let src = std::fs::read_to_string(&profile)?;
-            let p = bpic_handler::profile::HandlerProfile::from_toml_str(&src)?;
-            println!("profile {} (model {}) OK", p.name, p.model);
-            println!(
-                "checksum algo : {:?} (reviewed set only — G4)",
-                p.checksum.algo
-            );
-            println!("field order   : {:?}", p.field_order.order);
-            println!("delimiter     : {:?}, end {:?}", p.delimiter, p.request_end);
-            // X3: the profile's own claim, never inferred from its contents.
-            match p.contract_status {
-                bpic_handler::profile::ContractStatus::Illustrative => {
-                    println!("contract status : ILLUSTRATIVE - encode_live() will refuse");
-                    println!("                    (X3: direction, byte samples, firmware and");
-                    println!("                    timing bounds still owed by TDE/Automation)");
-                }
-                bpic_handler::profile::ContractStatus::Verified => {
-                    println!("contract status : VERIFIED (live encode permitted)");
-                }
-            }
-        }
-        Cmd::Diff { a, b } => {
-            let ea = dedupe(Journal::open_buffered(a)?.replay()?)?;
-            let eb = dedupe(Journal::open_buffered(b)?.replay()?)?;
-            for i in 0..ea.len().max(eb.len()) {
-                match (&ea.get(i), &eb.get(i)) {
-                    (Some(x), Some(y)) if x.kind == y.kind && x.payload == y.payload => {}
-                    (Some(x), Some(y)) => {
-                        println!("divergence at event {i}:");
-                        println!(
-                            "  a: {} {} {}",
-                            x.event_id,
-                            x.kind_tag(),
-                            serde_json::to_string(&x.payload)?
-                        );
-                        println!(
-                            "  b: {} {} {}",
-                            y.event_id,
-                            y.kind_tag(),
-                            serde_json::to_string(&y.payload)?
-                        );
-                        std::process::exit(2);
-                    }
-                    (Some(x), None) => {
-                        println!(
-                            "divergence at event {i}: only in a ({} {})",
-                            x.event_id,
-                            x.kind_tag()
-                        );
-                        std::process::exit(2);
-                    }
-                    (None, Some(y)) => {
-                        println!(
-                            "divergence at event {i}: only in b ({} {})",
-                            y.event_id,
-                            y.kind_tag()
-                        );
-                        std::process::exit(2);
-                    }
-                    (None, None) => break,
-                }
-            }
-            println!("identical event streams");
-        }
+        } => finish(tools::ui_preview(
+            &profile,
+            replay.as_deref(),
+            width,
+            height,
+        )?),
+        Cmd::HandlerCheck { profile } => finish(tools::handler_check(&profile)?),
+    }
+}
+
+/// Print a report and set the process status from its outcome.
+///
+/// The mapping *is* the operator contract: 0 clean, 1 diagnostics, 2
+/// divergence, 3 a storage refusal. A refusal raised as an `Err` instead of a
+/// report is mapped by [`bpic::durable::exit_code`] in `main`, which is the same
+/// 3 — one status per meaning, whichever path produced it.
+fn finish(report: Report) -> bpic_domain::Result<()> {
+    for line in &report.lines {
+        println!("{line}");
+    }
+    match report.outcome {
+        Outcome::Ok => {}
+        Outcome::Diagnostics => std::process::exit(1),
+        Outcome::Divergence(_) => std::process::exit(2),
+        Outcome::Refused => std::process::exit(bpic::durable::EXIT_PREFLIGHT_REFUSED as i32),
     }
     Ok(())
 }
