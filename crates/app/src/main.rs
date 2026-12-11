@@ -1,6 +1,7 @@
 //! One CLI entry point (plan §4). Offline surface: doctor, lint, run --mode
-//! sim, replay, diff, ui-preview, ui-layout, handler-check, and `mcp`. No live
-//! I/O paths exist in this binary; production modes are added behind preflight
+//! sim, replay, diff, ui-preview, ui-layout, handler-check, and `mcp`. The
+//! only live I/O path is `uart-test` — a narrow, allow-listed engineering
+//! probe (see `uart_test`); production modes are added behind preflight
 //! in later increments.
 //!
 //! This file only parses arguments, prints a [`bpic::tools::Report`], and maps
@@ -119,6 +120,35 @@ enum Cmd {
     /// Serve the Model Context Protocol over stdio, so an agent can drive the
     /// offline surface. stdout carries the protocol only.
     Mcp,
+    /// Live UART probe (engineering, Windows only): send allow-listed
+    /// read-only `tt_*` commands to a fixture COM port and print the parsed
+    /// responses. No recipe, no journal, no verdict — C1 evidence gathering,
+    /// not a station run. Commands outside the read-only allow-list need
+    /// `--allow-write`; the hard deny-list (reset / write / power / motion /
+    /// counter / baud-select) is never sent, flag or no flag.
+    UartTest {
+        /// Fixture MCU COM port (e.g. COM3)
+        #[arg(long, default_value = "COM3")]
+        port: String,
+        /// Baud rate; the WIB fixture link is 230400 8N1
+        #[arg(long, default_value_t = 230400)]
+        baud: u32,
+        /// Commands to send (default: the read-only allow-list — tt_info,
+        /// tt_brddetect, tt_rfixture_station, tt_read_calibration_values)
+        #[arg(long)]
+        cmds: Vec<String>,
+        /// Per-command response timeout, in milliseconds
+        #[arg(long, default_value_t = 4000)]
+        timeout_ms: u64,
+        /// Machine-readable output (one JSON object per command)
+        #[arg(long)]
+        json: bool,
+        /// Allow commands outside the read-only allow-list. The deny-list
+        /// still applies: reset/write/power/motion/counter/baud-select are
+        /// refused even with this flag.
+        #[arg(long)]
+        allow_write: bool,
+    },
 }
 
 fn main() {
@@ -218,6 +248,21 @@ fn real_main() -> bpic_domain::Result<()> {
             }
             finish(report)
         }
+        Cmd::UartTest {
+            port,
+            baud,
+            cmds,
+            timeout_ms,
+            json,
+            allow_write,
+        } => finish(bpic::uart_test::run(&bpic::uart_test::UartTestRequest {
+            port,
+            baud,
+            cmds,
+            timeout: std::time::Duration::from_millis(timeout_ms),
+            json,
+            allow_write,
+        })),
     }
 }
 

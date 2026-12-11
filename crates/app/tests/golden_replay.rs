@@ -243,6 +243,11 @@ fn durable_run_writes_manifest_preflight_and_trace_accounting() {
         "topology is never claimed verified"
     );
     assert!(!manifest.recipe.sha256.is_empty());
+    // The evidence names the API that answered: the platform's own probe,
+    // so the same run means the same thing on every station OS.
+    #[cfg(windows)]
+    assert_eq!(manifest.storage.probe, "GetDiskFreeSpaceExW");
+    #[cfg(unix)]
     assert_eq!(manifest.storage.probe, "statvfs");
     assert!(report.trace_used > 0, "trace bytes must be accounted");
     assert!(report.summary.is_pass(), "{:?}", report.summary.render());

@@ -1,0 +1,8 @@
+﻿DummyMCU.lua:410: ret = DummyMCU.SendReceive("get_adc_value",(sequence and sequence.timeout) or 2000)
+DummyMCU.lua:896: ret = DummyMCU.SendReceive("get_adc_value", (sequence and sequence.timeout) or 2000)
+DummyMCU.lua:908: ret = DummyMCU.sendDummyUart("get_adc_value", (sequence and sequence.timeout) or 2000)
+MCU.lua:824: ret = _MCU.SendReceiveEx("get_adc_value",(sequence and sequence.timeout) or 2000)
+DummyMCU.lua:409: ret = DummyMCU.SendReceive("get_adc_value",(sequence and sequence.timeout) or 2000)
+DummyMCU.lua:895: ret = DummyMCU.SendReceive("get_adc_value", (sequence and sequence.timeout) or 2000)
+DummyMCU.lua:907: ret = DummyMCU.sendDummyUart("get_adc_value", (sequence and sequence.timeout) or 2000)
+MCU.lua:824: ret = _MCU.SendReceiveEx("get_adc_value",(sequence and sequence.timeout) or 2000)

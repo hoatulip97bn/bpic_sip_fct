@@ -1,0 +1,64 @@
+﻿### C:\Users\702889\OneDrive\1_Tools\13_bpic_firmware\FW\CYG_P2_file\bkp\TestManager_BPIC_SIP\LuaDriver\Driver\instrument\MCU-0817.lua:411
+function _MCU.SendReceiveEx(cmd, timeout, len)
+    if not MCU_device.IsOpen(DeviceName) then
+        print("MCU.SendReceive: port is disconnected for device", DeviceName);
+        return nil;
+    end
+
+    print((_MCU.isWithTime and time_utils.get_time_string_ms() or "") .. " MCU.SendReceive Send:", cmd, timeout);
+    local ret = MCU_device.SendReceive(DeviceName, cmd .. tt_cmd_EndString, timeout, len);
+    print((_MCU.isWithTime and time_utils.get_time_string_ms() or "") .. " MCU.SendReceive Recv:", ret);
+    if ret then
+        return ret;
+    else
+        return nil;
+    end
+end
+
+local function checkResponse(result)
+    local result1 = string.match(tostring(result), "fixture_done")
+    local result2 = string.match(tostring(result), "calibration_done")
+    return (result1 ~= nil) or (result2 ~= nil);
+end
+
+local function parseResponse(cmd, result)
+    local cmdEx = common.EncodeLuaChar(cmd);
+    return string.match(tostring(result), cmdEx .. "\r\n(.+)\r\nfixture_done") or
+               string.match(tostring(result), cmdEx .. "\r\n(.+)\r\ncalibration_done");
+end
+
+local function parseDataEx(specStr, result)
+    local count = 1
+    local isOK = false;
+### C:\Users\702889\OneDrive\1_Tools\13_bpic_firmware\FW\CYG_P2_file\bkp\TestManager_BPIC_SIP\LuaDriver\Driver\instrument\MCU.lua:411
+function _MCU.SendReceiveEx(cmd, timeout, len)
+    if not MCU_device.IsOpen(DeviceName) then
+        print("MCU.SendReceive: port is disconnected for device", DeviceName);
+        return nil;
+    end
+
+    print((_MCU.isWithTime and time_utils.get_time_string_ms() or "") .. " MCU.SendReceive Send:", cmd, timeout);
+    local ret = MCU_device.SendReceive(DeviceName, cmd .. tt_cmd_EndString, timeout, len);
+    print((_MCU.isWithTime and time_utils.get_time_string_ms() or "") .. " MCU.SendReceive Recv:", ret);
+    if ret then
+        return ret;
+    else
+        return nil;
+    end
+end
+
+local function checkResponse(result)
+    local result1 = string.match(tostring(result), "fixture_done")
+    local result2 = string.match(tostring(result), "calibration_done")
+    return (result1 ~= nil) or (result2 ~= nil);
+end
+
+local function parseResponse(cmd, result)
+    local cmdEx = common.EncodeLuaChar(cmd);
+    return string.match(tostring(result), cmdEx .. "\r\n(.+)\r\nfixture_done") or
+               string.match(tostring(result), cmdEx .. "\r\n(.+)\r\ncalibration_done");
+end
+
+local function parseDataEx(specStr, result)
+    local count = 1
+    local isOK = false;

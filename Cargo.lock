@@ -123,6 +123,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bpic-gui"
+version = "0.1.0"
+dependencies = [
+ "bpic-domain",
+ "bpic-hal",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "bpic-hal"
 version = "0.1.0"
 dependencies = [

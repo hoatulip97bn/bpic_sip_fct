@@ -36,3 +36,9 @@ impl Adapter {
         }
     }
 }
+
+/// Windows raw-Win32 [`UartPort`] implementation (`cfg(windows)` only):
+/// the engineering probe transport for the WIB fixture port. Byte-exact,
+/// dependency-free, one owner per handle.
+#[cfg(windows)]
+pub mod windows;

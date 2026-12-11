@@ -3,8 +3,12 @@
 Implements the first engineering increment of `BPIC_Rust_Station_Amkor_Rev5.md` §6:
 **read-only identity → parse → event journal → offline replay/diff**, plus the
 code-level resolutions of review gaps G1–G10 (Rev 5 change log).
-No live I/O exists in this slice; `--mode sim` only. Production modes are
-deliberately unwired (the CLI rejects them).
+No live I/O exists in this slice beyond `uart-test` — a narrow, allow-listed
+Windows engineering probe (read-only commands only; hard deny-list enforced
+in code) — and `bpic-gui`, a dependency-free native Win32 window that watches
+which WIB/TIB MCUs are online over their per-site serial links. `run` stays
+`--mode sim` only. Production modes are deliberately unwired (the CLI rejects
+them).
 
 ## Layout (plan §2 boundaries)
 
@@ -13,7 +17,7 @@ deliberately unwired (the CLI rejects them).
 | `domain` | Event envelope (`schema_version` 1, `sdk_version`, dual-clock fields), identities, verdict vocabulary + `SortPermission`, idempotency keys, payload digests, `ClockObserver` (G6) | Device I/O |
 | `flow` | Recipe YAML → typed IR compiler + lint; `deny_unknown_fields`, rejects unsupported steps | Device commands |
 | `runtime` | Station lifecycle state machine with explicit transition table (`Hold`/`Abort`/`Quarantine` branches); **permission-gated `SortAck`** (G3) | UI, vendor limits |
-| `hal` | Capability traits (`UartPort`, `IdentitySource`); byte-exact transport contract | Verdicts |
+| `hal` | Capability traits (`UartPort`, `IdentitySource`); byte-exact transport contract; **Windows raw-Win32 `WinUartPort` (`cfg(windows)`, zero dependencies: CreateFile/Read/Write + DCB/COMMTIMEOUTS, poll-style reads, one owner per handle)** | Verdicts |
 | `cyg` | CYG frame codec: CRLF requests, configurable completion markers (`_done`, `fixture_done`, `calibration_done` — P1 evidence, cross-check D5), incremental reader with overflow reset | Verdicts, MES |
 | `tt` | TT frame codec: LF requests, `fixture_done`, prefix/value extraction | Verdicts |
 | `sim` | Deterministic scripted fixture with fault scenarios: ok / missing-suffix / wrong-fixture / partial-frame | Live devices |
@@ -22,8 +26,9 @@ deliberately unwired (the CLI rejects them).
 | `plugin_host` | SDK↔engine version negotiation and envelope schema gating (G1): reject out-of-range workers before any production event | Process management (X2) |
 | `ui_profile` | Layout-safe profile resolution (G5): deterministic column layout — mandatory fields always visible, priority-desc then declaration-order tie-break; presentation-only | Rendering, widgets, Abort rebind |
 | `ui` | **X4:** Ratatui rendering of the resolver's output — read-only view model, snapshot-tested at fixed sizes, minimal safety screen, DUT-ID masking, every condition also carries text (colour is never the only signal) | Terminal I/O, event loop, keybindings, business rules |
-| `app` | `bpic` CLI: `doctor`, `lint`, `run --mode sim`, `replay`, `diff`, `ui-layout`, `ui-preview`, `handler-check`, `uart-log`, `result`, `mcp`; and `durable` — the preflight → manifest → journaled-append path shared by the CLI, the tests and the MCP tools. Also owns `step` (the recipe step executor), `uart_log` (per-step human-readable log) and `result` (what a run amounted to) | Second sequence engine |
+| `app` | `bpic` CLI: `doctor`, `lint`, `run --mode sim`, `replay`, `diff`, `ui-layout`, `ui-preview`, `handler-check`, `uart-log`, `result`, `mcp`, `uart-test` (Windows-only live probe: read-only allow-list + hard deny-list, reuses the `cyg` codec, no recipe/journal/verdict); and `durable` — the preflight → manifest → journaled-append path shared by the CLI, the tests and the MCP tools. Also owns `step` (the recipe step executor), `uart_log` (per-step human-readable log) and `result` (what a run amounted to) | Second sequence engine |
 | `mcp` | **Model Context Protocol over stdio** (JSON-RPC 2.0 framing, the serve loop, the shape of a tool description): hands every call to the `ToolProvider` the application supplies | Station logic, journals, verdicts, any domain type |
+| `gui` | **`bpic-gui` — native Win32 MCU monitor** (Windows-only, zero GUI dependencies: `user32`/`gdi32` via inline FFI): a window listing every configured MCU with a live ONLINE/OFFLINE/LINK ERROR indicator, driven by `mcu_devices.toml` (see below) | Recipes, journals, verdicts, any station logic |
 
 Also: `schemas/event.schema.json` (SDK contract: `sdk_version`, dual-clock fields,
 `trace_evicted`, `storage_refused`, and the step-identity kinds `step_begin` /
@@ -36,7 +41,7 @@ X3 sign-off required before live encode), and `crates/app/tests/golden_replay.rs
 ## Build / test
 
 ```sh
-cargo test --workspace          # 159 tests, no network, no I/O outside tempdir
+cargo test --workspace          # 185 tests, no network, no I/O outside tempdir
 cargo run -p bpic -- doctor --profile cyg --read-only
 cargo run -p bpic -- lint examples/recipes/fixture_identity.yaml
 BPIC_EXPECTED_FIXTURE_SN=SIM-FIX-0001 \
@@ -51,7 +56,47 @@ cargo run -p bpic -- uart-log /tmp/j.jsonl           # per-step log, stdout only
 cargo run -p bpic -- result /tmp/j.jsonl             # verdict + per-step counts
 printf 'q\n' | cargo run -p bpic -- run --step ...   # single-step debug (sim)
 cargo run -p bpic -- mcp               # serve MCP over stdio (see below)
+cargo run -p bpic -- uart-test --port COM3          # live read-only probe (Windows)
+cargo run -p bpic -- uart-test --port COM3 --json   # machine-readable probe output
+cargo run -p bpic-gui --release                     # MCU online monitor window (Windows)
 ```
+
+### MCU monitor (`bpic-gui`)
+
+Run the exe directly (or `cargo run -p bpic-gui --release`) and a native
+Win32 window appears listing every configured MCU with a colour indicator:
+**ONLINE** (green — the port answered `_done`), **OFFLINE** (red — silent
+within the timeout), **LINK ERROR** (orange — the port itself could not be
+used: busy, missing, I/O error). Each row also shows the probe evidence
+(bytes/ms or the failure reason) and how long ago the MCU was last online.
+
+The device list lives in **`mcu_devices.toml`** next to the exe (a sample is
+auto-created on first run; pass a different path as the first argument). One
+`[[mcu]]` entry = one serial link = one MCU, so *the entry count is the
+configured MCU count*:
+
+```toml
+[device]
+name = "BPIC WIB station"
+poll_interval_ms = 1000   # full sweep cadence
+probe_timeout_ms = 500    # per-MCU wait for '_done'
+
+[[mcu]]
+label = "WIB"
+port  = "COM3"
+baud  = 230400            # default; probe_cmd = "tt_info" is the default
+```
+
+Saving an edit hot-reloads the window within ~2 s — no restart. Each sweep
+opens every link fresh (`CreateFile` per probe, so no stale-response hazard),
+sends `<probe_cmd>\n` (CYG contract: `tt_*` commands are LF-terminated) and
+watches for the `_done` marker — the same detect string the firmware and the
+Trantest/CYG drivers use. Presence is **not** read from `tt_brddetect`: per
+firmware analysis `board_detect=0/1` answers "DUT seated?", not board
+inventory; each TIB/site has its own serial link (Trantest `GeneralConfig`
+layout), and the link that answers is the one that is online. The monitor is
+read-only by construction — it only ever sends the configured probe command
+and holds no write path.
 
 ### Durable run path (`app::durable`)
 

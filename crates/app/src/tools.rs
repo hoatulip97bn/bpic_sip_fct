@@ -68,7 +68,7 @@ pub const EVENT_SCHEMA: &str = include_str!("../../../schemas/event.schema.json"
 pub fn doctor(profile: &str) -> Report {
     Report::new(
         vec![
-            "mode            : offline (R1 slice; no live I/O compiled in)".to_string(),
+            "mode            : offline (R1 slice; live I/O is limited to the `uart-test` engineering probe)".to_string(),
             format!("adapter profile : {profile}"),
             format!("known caps      : {:?}", crate::R1_CAPABILITIES),
             "journal support : jsonl append + replay + dedupe".to_string(),

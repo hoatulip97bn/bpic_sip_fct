@@ -1,5 +1,6 @@
 //! Shared logic for the `bpic` CLI and integration tests (plan §4/§6).
-//! R1 offline surface only; no live I/O paths exist yet.
+//! R1 offline surface; the one narrow exception is [`uart_test`] — the
+//! Windows engineering probe (read-only allow-list, no recipe, no journal).
 
 pub mod durable;
 pub mod mcp;
@@ -9,6 +10,9 @@ pub mod session;
 pub mod step;
 pub mod tools;
 pub mod uart_log;
+/// Live UART probe for the WIB fixture port (`uart-test` subcommand).
+/// Engineering evidence gathering only — see the module docs for the gate.
+pub mod uart_test;
 
 /// Capability keys the R1 engine recognizes (flow lint allow-list).
 ///
