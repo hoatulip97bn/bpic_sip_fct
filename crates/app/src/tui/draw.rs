@@ -303,9 +303,9 @@ fn draw_recipe(app: &mut App, f: &mut Frame, area: Rect) {
 
 fn draw_status(app: &App, f: &mut Frame, area: Rect) {
     let keys = if app.running() {
-        "tab:view  ↑↓:site  q:quit"
+        "h/l:pane  j/k:site  ?:help  q:quit"
     } else {
-        "r:run  s:scenario  x:reset  tab:view  1-5:pane  ↑↓:select/scroll  ?:help  q:quit"
+        "r:run  s:scenario  x:reset  h/l:pane  j/k:move  d/u:half-page  gg/G:ends  f:follow  ?:help  q:quit"
     };
     f.render_widget(
         Paragraph::new(Line::from(vec![
@@ -333,10 +333,10 @@ fn draw_help(f: &mut Frame) {
         Line::from(" x        reset the board (clears presentation, keeps journal)"),
         Line::from(""),
         Line::from(" mouse    click pane tabs / site rows · wheel scrolls"),
-        Line::from(" tab      next pane        1-5   jump to pane"),
-        Line::from(" ↑ / k    select site / scroll up"),
-        Line::from(" ↓ / j    select site / scroll down"),
-        Line::from(" PgUp/Dn  scroll by page   g / G   top / bottom"),
+        Line::from(" h / l    pane left / right"),
+        Line::from(" j / k    select site / scroll down / up"),
+        Line::from(" d / u    half-page down / up"),
+        Line::from(" gg / G   top / bottom of the list"),
         Line::from(" f        toggle follow (pin list to newest line)"),
         Line::from(""),
         Line::from(" ?        this help        q       quit"),

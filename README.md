@@ -52,8 +52,10 @@ cargo run -p bpic -- tui --replay /tmp/j.jsonl     # console, read-only journal
 cargo run -p bpic -- tui --recipe my.yaml          # console, explicit recipe
 ```
 
-In the console: `r` run · `s` cycle scenario · `x` reset board · `tab`/`1-5`
-switch panes (Dashboard/Events/UART/Result/Recipe) · `?` help · `q` quit.
+In the console — **vim keymap**: `h`/`l` pane left/right (Dashboard,
+Events, UART, Result, Recipe) · `j`/`k` down/up · `d`/`u` half-page ·
+`gg`/`G` top/bottom · `f` follow · `r` run · `s` cycle scenario · `x` reset
+board · `?` help · `q` quit.
 **Mouse works too**: click the pane tabs, click a site row to select it, wheel
 scrolls (moves selection on the dashboard). On Windows the exe is a
 GUI-subsystem binary — double-clicking it allocates a console and opens the

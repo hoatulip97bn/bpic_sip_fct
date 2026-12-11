@@ -215,6 +215,9 @@ pub struct App {
     /// True once the finished run's journal has been persisted — writing it
     /// twice would duplicate every line.
     pub journal_written: bool,
+    /// Vim's `g` waits for its second half: `gg` jumps to the top of the
+    /// list. A lone `g` does nothing until the next key resolves it.
+    pub pending_g: bool,
     /// What the last frame drew where — mouse hit-testing.
     pub hit: HitRegions,
     pub recipe: Option<IrRecipe>,
@@ -254,6 +257,7 @@ impl App {
             status: String::from("press r to run the recipe on all sites (sim)"),
             journal_path: None,
             journal_written: false,
+            pending_g: false,
             hit: HitRegions::default(),
             recipe: None,
             lint_warnings: Vec::new(),

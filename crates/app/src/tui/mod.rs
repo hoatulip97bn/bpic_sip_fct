@@ -498,31 +498,43 @@ fn event_loop(
                 if key.kind == KeyEventKind::Release {
                     continue;
                 }
+                // Vim is the keymap: h/l move across panes, j/k through rows
+                // and lines, gg/G to the ends, d/u half-pages. Any other key
+                // cancels a pending `g`, exactly like vim resolving an
+                // incomplete mapping.
+                app.pending_g = false;
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc if !app.help => break,
                     KeyCode::Char('?') | KeyCode::F(1) => app.help = !app.help,
-                    KeyCode::Tab => {
+                    KeyCode::Char('h') => {
+                        let i = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);
+                        app.view = View::ALL[(i + View::ALL.len() - 1) % View::ALL.len()];
+                        app.scroll = 0;
+                    }
+                    KeyCode::Char('l') => {
                         let i = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);
                         app.view = View::ALL[(i + 1) % View::ALL.len()];
                         app.scroll = 0;
                     }
-                    KeyCode::Char(c @ '1'..='5') => {
-                        app.view = View::ALL[(c as u8 - b'1') as usize];
-                        app.scroll = 0;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => match app.view {
+                    KeyCode::Char('j') | KeyCode::Down => match app.view {
                         View::Dashboard => {
                             app.selected = (app.selected + 1).min(app.sites.len() - 1)
                         }
                         _ => app.scroll = app.scroll.saturating_add(1),
                     },
-                    KeyCode::Up | KeyCode::Char('k') => match app.view {
+                    KeyCode::Char('k') | KeyCode::Up => match app.view {
                         View::Dashboard => app.selected = app.selected.saturating_sub(1),
                         _ => app.scroll = app.scroll.saturating_sub(1),
                     },
-                    KeyCode::PageDown => app.scroll = app.scroll.saturating_add(10),
-                    KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(10),
-                    KeyCode::Char('g') => app.scroll = 0,
+                    KeyCode::Char('d') => app.scroll = app.scroll.saturating_add(10),
+                    KeyCode::Char('u') => app.scroll = app.scroll.saturating_sub(10),
+                    KeyCode::Char('g') => {
+                        if app.pending_g {
+                            app.scroll = 0;
+                        } else {
+                            app.pending_g = true;
+                        }
+                    }
                     KeyCode::Char('G') => app.scroll = u16::MAX,
                     KeyCode::Char('f') => app.follow = !app.follow,
                     KeyCode::Char('r') if !app.running() => start_run(app, recipe),
