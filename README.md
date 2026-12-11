@@ -40,6 +40,23 @@ X3 sign-off required before live encode), and `crates/app/tests/golden_replay.rs
 
 ## Build / test
 
+**The console is the front door.** Running `bpic` with no arguments opens the
+interactive station console (crossterm + ratatui): eight sim sites, live
+streamed events, per-site UART/result panes. The subcommands (`run`, `replay`,
+`mcp`, …) are the backend surface — the same session and event rules, headless.
+
+```sh
+cargo run -p bpic                                   # opens the console
+cargo run -p bpic -- tui --scenario wrong-fixture  # console, fault scenario
+cargo run -p bpic -- tui --replay /tmp/j.jsonl     # console, read-only journal
+cargo run -p bpic -- tui --recipe my.yaml          # console, explicit recipe
+```
+
+In the console: `r` run · `s` cycle scenario · `x` reset board · `tab`/`1-5`
+switch panes (Dashboard/Events/UART/Result/Recipe) · `?` help · `q` quit.
+Finished runs write `bpic-tui-<run_id>.jsonl`, which `replay`/`result`/
+`uart-log` read back unchanged.
+
 ```sh
 cargo test --workspace          # 185 tests, no network, no I/O outside tempdir
 cargo run -p bpic -- doctor --profile cyg --read-only

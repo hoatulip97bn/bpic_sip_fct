@@ -99,9 +99,7 @@ pub fn probe_link(port: &mut dyn UartPort, cmd: &str, timeout: Duration) -> (Sta
 }
 
 /// The production opener: a fresh raw-Win32 port per sweep.
-fn open_win(
-    c: &UartConfig,
-) -> DomainResult<Box<dyn UartPort>> {
+fn open_win(c: &UartConfig) -> DomainResult<Box<dyn UartPort>> {
     let p = WinUartPort::open(c)?;
     Ok(Box::new(p))
 }
@@ -122,7 +120,11 @@ pub fn sweep(
         };
         let (state, detail) = match open(&uart) {
             Err(e) => (State::LinkError, format!("{e}")),
-            Ok(mut port) => probe_link(&mut *port, &m.probe_cmd, Duration::from_millis(cfg.device.probe_timeout_ms)),
+            Ok(mut port) => probe_link(
+                &mut *port,
+                &m.probe_cmd,
+                Duration::from_millis(cfg.device.probe_timeout_ms),
+            ),
         };
         if state == State::Online {
             last_ok.insert(key.clone(), Instant::now());
@@ -140,11 +142,7 @@ pub fn sweep(
 }
 
 /// Background poller: sweep, send the snapshot, sleep, repeat until stopped.
-pub fn poll_loop(
-    cfg: Arc<Mutex<DeviceConfig>>,
-    tx: Sender<Sweep>,
-    stop: Arc<AtomicBool>,
-) {
+pub fn poll_loop(cfg: Arc<Mutex<DeviceConfig>>, tx: Sender<Sweep>, stop: Arc<AtomicBool>) {
     let mut last_ok: HashMap<String, Instant> = HashMap::new();
     while !stop.load(Ordering::SeqCst) {
         let (rows, interval) = {

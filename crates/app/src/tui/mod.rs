@@ -33,7 +33,8 @@ use state::{App, Msg, Phase, View};
 /// the console cannot be pointed at behaviour the CLI does not have.
 pub struct TuiArgs {
     pub profile: String,
-    pub recipe: std::path::PathBuf,
+    /// None → resolve the bundled identity recipe (see [`resolve_recipe`]).
+    pub recipe: Option<std::path::PathBuf>,
     pub scenario: String,
     pub sites: u16,
     pub run_id: String,
@@ -41,13 +42,66 @@ pub struct TuiArgs {
     pub replay: Option<std::path::PathBuf>,
 }
 
+impl TuiArgs {
+    /// The arguments a bare `bpic` gets: the bundled recipe, eight sites,
+    /// the happy-path scenario, a fresh run id.
+    pub fn default_console() -> Self {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self {
+            profile: "cyg".into(),
+            recipe: None,
+            scenario: "ok".into(),
+            sites: 8,
+            run_id: format!("R-TUI-{secs}"),
+            replay: None,
+        }
+    }
+}
+
+/// The recipe compiled into the binary, so a double-clicked `bpic` in a
+/// downloaded folder still opens the console.
+const EMBEDDED_RECIPE: &str = include_str!("../../../../examples/recipes/fixture_identity.yaml");
+
+/// Where the recipe comes from: the explicit path if given (missing is an
+/// error — a typo must not silently fall back), otherwise the first hit of
+/// cwd, examples/recipes next to cwd and next to the executable, and finally
+/// the embedded copy.
+fn resolve_recipe(requested: Option<&std::path::Path>) -> Result<(String, String)> {
+    if let Some(p) = requested {
+        let src = std::fs::read_to_string(p)?;
+        return Ok((src, p.display().to_string()));
+    }
+    let mut candidates: Vec<std::path::PathBuf> =
+        vec!["examples/recipes/fixture_identity.yaml".into()];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("examples/recipes/fixture_identity.yaml"));
+            candidates.push(dir.join("fixture_identity.yaml"));
+        }
+    }
+    for c in &candidates {
+        if c.is_file() {
+            if let Ok(src) = std::fs::read_to_string(c) {
+                return Ok((src, c.display().to_string()));
+            }
+        }
+    }
+    Ok((
+        EMBEDDED_RECIPE.to_string(),
+        "(embedded fixture_identity.yaml)".into(),
+    ))
+}
+
 pub fn run(args: TuiArgs) -> Result<()> {
-    let src = std::fs::read_to_string(&args.recipe)?;
+    let (src, recipe_desc) = resolve_recipe(args.recipe.as_deref())?;
     let recipes = compile_yaml(&src)?;
     let recipe: IrRecipe = recipes
         .into_iter()
         .next()
-        .ok_or_else(|| format!("recipe file defines no recipe: {}", args.recipe.display()))?;
+        .ok_or_else(|| format!("recipe defines no recipe (source: {recipe_desc})"))?;
     let known: Vec<&str> = crate::R1_CAPABILITIES.to_vec();
     let lint_warnings = lint(&recipe, &known);
 
@@ -59,6 +113,7 @@ pub fn run(args: TuiArgs) -> Result<()> {
     app.scenario_name = args.scenario.clone();
     app.recipe = Some(recipe.clone());
     app.lint_warnings = lint_warnings;
+    app.status = format!("recipe: {recipe_desc} — press r to run (sim)");
 
     if let Some(journal) = &args.replay {
         load_journal(&mut app, journal)?;

@@ -19,11 +19,13 @@ use bpic::uart_log;
 #[command(
     name = "bpic",
     version,
-    about = "BPIC unified Rust station (R1 offline slice)"
+    about = "BPIC unified Rust station (R1 offline slice)",
+    long_about = "Running `bpic` with no subcommand opens the interactive station console. The subcommands are the backend surface: the same session, executor and event rules the console drives, usable headless, scripted, or over MCP."
 )]
 struct Cli {
+    /// Omit to open the interactive console (`bpic tui`).
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -124,9 +126,12 @@ enum Cmd {
         /// Station profile: cyg | tt (adapter selection only)
         #[arg(long, default_value = "cyg")]
         profile: String,
-        /// Recipe file (identity flow family)
+        /// Recipe file (identity flow family). Omit to use the bundled
+        /// fixture_identity.yaml (searched in the working directory, next to
+        /// the executable, and in examples/recipes; the embedded default is
+        /// the last resort).
         #[arg(long)]
-        recipe: PathBuf,
+        recipe: Option<PathBuf>,
         /// Initial sim scenario: ok | missing-suffix | wrong-fixture |
         /// partial-frame | uncalibrated
         #[arg(long, default_value = "ok")]
@@ -134,8 +139,8 @@ enum Cmd {
         /// How many sites the console drives
         #[arg(long, default_value_t = 8)]
         sites: u16,
-        #[arg(long, default_value = "R-TUI")]
-        run_id: String,
+        #[arg(long)]
+        run_id: Option<String>,
         /// Load a finished journal into the console read-only instead of running
         #[arg(long)]
         replay: Option<PathBuf>,
@@ -185,7 +190,12 @@ fn main() {
 
 fn real_main() -> bpic_domain::Result<()> {
     let cli = Cli::parse();
-    match cli.cmd {
+    // No subcommand: the console is the front door. The CLI subcommands are
+    // the backend surface — same session, same events, headless.
+    if cli.cmd.is_none() {
+        return tui_cmd(None);
+    }
+    match cli.cmd.unwrap() {
         Cmd::Mcp => {
             // stdin/stdout are the protocol. Anything printed here would
             // corrupt the stream for the client, so diagnostics go to stderr
@@ -209,14 +219,9 @@ fn real_main() -> bpic_domain::Result<()> {
             sites,
             run_id,
             replay,
-        } => bpic::tui::run(bpic::tui::TuiArgs {
-            profile,
-            recipe,
-            scenario,
-            sites,
-            run_id,
-            replay,
-        }),
+        } => tui_cmd(Some(tui_args(
+            profile, recipe, scenario, sites, run_id, replay,
+        ))),
         Cmd::Run {
             mode,
             profile,
@@ -301,6 +306,40 @@ fn real_main() -> bpic_domain::Result<()> {
             json,
             allow_write,
         })),
+    }
+}
+
+/// The console's arguments with the defaults filled in: no recipe flag →
+/// the bundled identity recipe; no run id → a clock-stamped one so two
+/// console sessions never write the same journal file.
+fn tui_args(
+    profile: String,
+    recipe: Option<PathBuf>,
+    scenario: String,
+    sites: u16,
+    run_id: Option<String>,
+    replay: Option<PathBuf>,
+) -> bpic::tui::TuiArgs {
+    bpic::tui::TuiArgs {
+        profile,
+        recipe,
+        scenario,
+        sites,
+        run_id: run_id.unwrap_or_else(|| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("R-TUI-{secs}")
+        }),
+        replay,
+    }
+}
+
+fn tui_cmd(args: Option<bpic::tui::TuiArgs>) -> bpic_domain::Result<()> {
+    match args {
+        Some(a) => bpic::tui::run(a),
+        None => bpic::tui::run(bpic::tui::TuiArgs::default_console()),
     }
 }
 

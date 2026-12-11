@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::config::{self, DeviceConfig};
-use crate::poll::{Sweep, State};
+use crate::poll::{State, Sweep};
 
 // --- FFI types (windef.h / winuser.h) ---
 type Handle = *mut c_void;
@@ -90,8 +90,18 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HINST;
     fn RegisterClassExW(cls: *const WndClassExW) -> u16;
     fn CreateWindowExW(
-        ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32,
-        w: i32, h: i32, parent: HWND, menu: Handle, inst: HINST, param: Handle,
+        ex: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: HWND,
+        menu: Handle,
+        inst: HINST,
+        param: Handle,
     ) -> HWND;
     fn DestroyWindow(hwnd: HWND) -> BOOL;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
@@ -115,9 +125,19 @@ extern "system" {
     fn SelectObject(dc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
     fn DeleteObject(obj: HGDIOBJ) -> BOOL;
     fn CreateFontW(
-        h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32,
-        underline: u32, charset: u32, out_prec: u32, clip_prec: u32,
-        quality: u32, pitch: u32, face: *const u16,
+        h: i32,
+        w: i32,
+        esc: i32,
+        orient: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        charset: u32,
+        out_prec: u32,
+        clip_prec: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
     ) -> HFONT;
     fn SetBkMode(dc: HDC, mode: i32) -> i32;
     fn SetTextColor(dc: HDC, color: u32) -> u32;
@@ -125,7 +145,17 @@ extern "system" {
     fn DrawTextW(dc: HDC, text: *const u16, len: i32, rect: *mut Rect, fmt: u32) -> i32;
     fn CreateCompatibleDC(dc: HDC) -> HDC;
     fn CreateCompatibleBitmap(dc: HDC, w: i32, h: i32) -> Handle;
-    fn BitBlt(dest: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, raster: u32) -> BOOL;
+    fn BitBlt(
+        dest: HDC,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: HDC,
+        sx: i32,
+        sy: i32,
+        raster: u32,
+    ) -> BOOL;
     fn DeleteDC(dc: HDC) -> BOOL;
 }
 
@@ -268,13 +298,29 @@ const FOOTER_H: i32 = 44;
 unsafe fn text(dc: HDC, x: i32, y: i32, w: i32, h: i32, s: &str, fmt: u32, color: u32) {
     let t: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
     SetTextColor(dc, color);
-    let mut r = Rect { left: x, top: y, right: x + w, bottom: y + h };
-    DrawTextW(dc, t.as_ptr(), -1, &mut r, fmt | DT_SINGLELINE | DT_NOPREFIX);
+    let mut r = Rect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    DrawTextW(
+        dc,
+        t.as_ptr(),
+        -1,
+        &mut r,
+        fmt | DT_SINGLELINE | DT_NOPREFIX,
+    );
 }
 
 unsafe fn fill(dc: HDC, x: i32, y: i32, w: i32, h: i32, color: u32) {
     let b = CreateSolidBrush(color);
-    let r = Rect { left: x, top: y, right: x + w, bottom: y + h };
+    let r = Rect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
     FillRect(dc, &r, b);
     DeleteObject(b as HGDIOBJ);
 }
@@ -313,9 +359,14 @@ unsafe fn draw_ui(dc: HDC, w: i32, h: i32) {
     SelectObject(dc, f_body as HGDIOBJ);
     let _ = old_t;
     text(
-        dc, 18, 50, w - 36, 22,
+        dc,
+        18,
+        50,
+        w - 36,
+        22,
         "WIB/TIB MCU monitor — ONLINE = the port answers '_done'",
-        DT_END_ELLIPSIS, C_GRAY,
+        DT_END_ELLIPSIS,
+        C_GRAY,
     );
 
     let rows: &[McuSnapshot] = match &app.latest {
@@ -333,12 +384,21 @@ unsafe fn draw_ui(dc: HDC, w: i32, h: i32) {
     } else {
         format!("{online} of {} online", rows.len())
     };
-    let counts_color = if !rows.is_empty() && online == rows.len() { C_ONLINE } else { C_FG };
+    let counts_color = if !rows.is_empty() && online == rows.len() {
+        C_ONLINE
+    } else {
+        C_FG
+    };
     text(dc, 18, 74, 300, 22, &counts, DT_END_ELLIPSIS, counts_color);
     text(
-        dc, 330, 74, (w - 348).max(60), 22,
+        dc,
+        330,
+        74,
+        (w - 348).max(60),
+        22,
         &format!("config: {}", app.cfg_path.display()),
-        DT_END_ELLIPSIS, C_GRAY,
+        DT_END_ELLIPSIS,
+        C_GRAY,
     );
 
     let visible = ((h - HEADER_H - FOOTER_H) / ROW_H).max(0) as usize;
@@ -346,18 +406,63 @@ unsafe fn draw_ui(dc: HDC, w: i32, h: i32) {
         let y = HEADER_H + i as i32 * ROW_H;
         fill(dc, 12, y + ROW_H - 1, w - 24, 1, C_LINE);
         fill(dc, 18, y + 8, 14, 14, state_color(row.state));
-        text(dc, 44, y, 160, ROW_H, &row.label, DT_VCENTER | DT_END_ELLIPSIS, C_FG);
-        text(dc, 210, y, 90, ROW_H, &row.port, DT_VCENTER, C_GRAY);
-        text(dc, 310, y, 110, ROW_H, row.state.label(), DT_VCENTER, state_color(row.state));
         text(
-            dc, 430, y, (w - 430 - 150).max(60), ROW_H,
-            &row.detail, DT_VCENTER | DT_END_ELLIPSIS, C_GRAY,
+            dc,
+            44,
+            y,
+            160,
+            ROW_H,
+            &row.label,
+            DT_VCENTER | DT_END_ELLIPSIS,
+            C_FG,
         );
-        let age = row.age_ms.map(format_age).unwrap_or_else(|| "never".to_string());
-        text(dc, w - 145, y, 130, ROW_H, &age, DT_VCENTER | DT_RIGHT, C_GRAY);
+        text(dc, 210, y, 90, ROW_H, &row.port, DT_VCENTER, C_GRAY);
+        text(
+            dc,
+            310,
+            y,
+            110,
+            ROW_H,
+            row.state.label(),
+            DT_VCENTER,
+            state_color(row.state),
+        );
+        text(
+            dc,
+            430,
+            y,
+            (w - 430 - 150).max(60),
+            ROW_H,
+            &row.detail,
+            DT_VCENTER | DT_END_ELLIPSIS,
+            C_GRAY,
+        );
+        let age = row
+            .age_ms
+            .map(format_age)
+            .unwrap_or_else(|| "never".to_string());
+        text(
+            dc,
+            w - 145,
+            y,
+            130,
+            ROW_H,
+            &age,
+            DT_VCENTER | DT_RIGHT,
+            C_GRAY,
+        );
     }
     if app.latest.is_none() {
-        text(dc, 18, HEADER_H + 8, w - 36, 24, "waiting for first sweep…", 0, C_GRAY);
+        text(
+            dc,
+            18,
+            HEADER_H + 8,
+            w - 36,
+            24,
+            "waiting for first sweep…",
+            0,
+            C_GRAY,
+        );
     }
 
     let fy = h - FOOTER_H + 8;
@@ -365,9 +470,14 @@ unsafe fn draw_ui(dc: HDC, w: i32, h: i32) {
         text(dc, 18, fy, w - 36, 26, n, DT_END_ELLIPSIS, C_LINKERR);
     } else if rows.len() > visible {
         text(
-            dc, 18, fy, w - 36, 26,
+            dc,
+            18,
+            fy,
+            w - 36,
+            26,
             &format!("+{} more — enlarge the window", rows.len() - visible),
-            DT_END_ELLIPSIS, C_GRAY,
+            DT_END_ELLIPSIS,
+            C_GRAY,
         );
     } else {
         text(
@@ -415,7 +525,13 @@ pub fn run(launch: Launch) -> i32 {
     // SAFETY: single-window program. APP is set before any window message can
     // arrive, lives for the whole loop, and is freed after it.
     unsafe {
-        let device_name = launch.cfg.lock().unwrap_or_else(|e| e.into_inner()).device.name.clone();
+        let device_name = launch
+            .cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device
+            .name
+            .clone();
         let app = Box::new(App {
             hwnd: ptr::null_mut(),
             rx: launch.rx,
@@ -434,8 +550,7 @@ pub fn run(launch: Launch) -> i32 {
         APP = Box::into_raw(app);
 
         let class_w: Vec<u16> = "bpic.mcu.monitor\0".encode_utf16().collect();
-        let title_w: Vec<u16> =
-            format!("{}\0", (*APP).device_name).encode_utf16().collect();
+        let title_w: Vec<u16> = format!("{}\0", (*APP).device_name).encode_utf16().collect();
         let hinst = GetModuleHandleW(ptr::null());
         let cls = WndClassExW {
             cb_size: size_of::<WndClassExW>() as u32,
@@ -457,9 +572,18 @@ pub fn run(launch: Launch) -> i32 {
         }
         crate::log("class registered");
         let hwnd = CreateWindowExW(
-            0, class_w.as_ptr(), title_w.as_ptr(), WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT, CW_USEDEFAULT, 980, 640,
-            ptr::null_mut(), ptr::null_mut(), hinst, ptr::null_mut(),
+            0,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            980,
+            640,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
         );
         if hwnd == ptr::null_mut() {
             crate::log("CreateWindowExW failed");

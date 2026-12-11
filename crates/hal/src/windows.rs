@@ -253,7 +253,10 @@ impl WinUartPort {
             write_total_timeout_multiplier: 1,
             write_total_timeout_constant: 5_000,
         };
-        if let Err(e) = check(unsafe { SetCommTimeouts(handle, &timeouts) }, "SetCommTimeouts") {
+        if let Err(e) = check(
+            unsafe { SetCommTimeouts(handle, &timeouts) },
+            "SetCommTimeouts",
+        ) {
             let _ = unsafe { CloseHandle(handle) };
             return Err(e);
         }
@@ -266,7 +269,10 @@ impl WinUartPort {
     /// late reply from a timed-out command can never be read as the answer
     /// to the next one.
     pub fn purge_input(&mut self) -> Result<()> {
-        check(unsafe { PurgeComm(self.handle, PURGE_RXCLEAR) }, "PurgeComm")
+        check(
+            unsafe { PurgeComm(self.handle, PURGE_RXCLEAR) },
+            "PurgeComm",
+        )
     }
 }
 

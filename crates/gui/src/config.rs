@@ -121,8 +121,8 @@ baud  = 230400
 
 /// Parse the config file. Errors are strings meant for the GUI banner.
 pub fn load(path: &Path) -> Result<DeviceConfig, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     toml::from_str(&text).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))
 }
 
@@ -140,7 +140,10 @@ pub fn load_or_create_sample(path: &Path) -> (DeviceConfig, Option<String>) {
             ),
             Err(e) => (
                 DeviceConfig::default(),
-                Some(format!("cannot write sample config {}: {e}", path.display())),
+                Some(format!(
+                    "cannot write sample config {}: {e}",
+                    path.display()
+                )),
             ),
         };
     }
@@ -181,10 +184,16 @@ baud = 115200
 "#;
         let cfg: DeviceConfig = toml::from_str(text).unwrap();
         assert_eq!(cfg.count(), 2);
-        assert_eq!(cfg.mcu[0].baud, 230_400, "baud defaults to the fixture rate");
+        assert_eq!(
+            cfg.mcu[0].baud, 230_400,
+            "baud defaults to the fixture rate"
+        );
         assert_eq!(cfg.mcu[1].baud, 115_200);
         assert_eq!(cfg.mcu[1].probe_cmd, "tt_info");
-        assert_eq!(cfg.device.name, "BPIC WIB station", "[device] defaults apply");
+        assert_eq!(
+            cfg.device.name, "BPIC WIB station",
+            "[device] defaults apply"
+        );
     }
 
     #[test]

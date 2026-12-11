@@ -38,7 +38,11 @@ fn main() {
 pub(crate) fn log(line: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("bpic_gui.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -55,14 +59,21 @@ fn windows_main() {
     use std::sync::{Arc, Mutex};
 
     // Config: first CLI argument, else next to the exe.
-    let cfg_path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| {
-        let mut p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bpic-gui.exe"));
-        p.pop();
-        p.push("mcu_devices.toml");
-        p
-    });
+    let cfg_path = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let mut p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bpic-gui.exe"));
+            p.pop();
+            p.push("mcu_devices.toml");
+            p
+        });
     let (cfg, notice) = config::load_or_create_sample(&cfg_path);
-    crate::log(&format!("start: {} mcu(s), notice={:?}", cfg.count(), notice));
+    crate::log(&format!(
+        "start: {} mcu(s), notice={:?}",
+        cfg.count(),
+        notice
+    ));
 
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
