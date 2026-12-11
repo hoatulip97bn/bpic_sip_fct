@@ -1,0 +1,304 @@
+//! `bpic tui` — the interactive station console (crossterm + ratatui).
+//!
+//! What this console is: the operator surface over the *same* session, step
+//! executor and event rules the CLI and the MCP server drive. Every line it
+//! shows is a recorded [`RunEvent`]; nothing is rendered that the journal
+//! would not contain. Runs are SIM-only (plan §4): production modes stay
+//! unwired until preflight, and this console refuses to pretend otherwise.
+//!
+//! What it adds over `bpic run`: eight sites driven concurrently, events
+//! streamed live through the [`bpic_domain`] tap on the sink, per-site
+//! UART/result panes, and the board reset — presentation-level affordances,
+//! never new authority.
+
+mod draw;
+mod state;
+
+use std::io::{Stdout, Write};
+use std::time::Duration;
+
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{backend::CrosstermBackend, Terminal};
+
+use bpic_domain::Result;
+use bpic_flow::{compile_yaml, lint, IrRecipe};
+
+use state::{App, Msg, Phase, View};
+
+/// Options the `tui` subcommand parses; all of them exist on `run` too, so
+/// the console cannot be pointed at behaviour the CLI does not have.
+pub struct TuiArgs {
+    pub profile: String,
+    pub recipe: std::path::PathBuf,
+    pub scenario: String,
+    pub sites: u16,
+    pub run_id: String,
+    /// Load a finished journal into the console instead of running (read-only).
+    pub replay: Option<std::path::PathBuf>,
+}
+
+pub fn run(args: TuiArgs) -> Result<()> {
+    let src = std::fs::read_to_string(&args.recipe)?;
+    let recipes = compile_yaml(&src)?;
+    let recipe: IrRecipe = recipes
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("recipe file defines no recipe: {}", args.recipe.display()))?;
+    let known: Vec<&str> = crate::R1_CAPABILITIES.to_vec();
+    let lint_warnings = lint(&recipe, &known);
+
+    let scenario = crate::scenario_from(&args.scenario)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
+    let mut app = App::new(&args.profile, args.sites, &args.run_id);
+    app.scenario = scenario;
+    app.scenario_name = args.scenario.clone();
+    app.recipe = Some(recipe.clone());
+    app.lint_warnings = lint_warnings;
+
+    if let Some(journal) = &args.replay {
+        load_journal(&mut app, journal)?;
+    }
+
+    let mut terminal = setup_terminal()?;
+    let outcome = event_loop(&mut terminal, &mut app, &recipe);
+    teardown_terminal(&mut terminal)?;
+    outcome
+}
+
+// ---------------------------------------------------------------- run driver
+
+fn start_run(app: &mut App, recipe: &IrRecipe) {
+    if app.running() {
+        app.status = String::from("a run is already in flight");
+        return;
+    }
+    app.reset();
+    for s in &mut app.sites {
+        s.phase = Phase::Running;
+    }
+    app.finished_sites = 0;
+    app.journal_written = false;
+    app.status = format!(
+        "running scenario '{}' on {} sites…",
+        app.scenario_name, app.total_sites
+    );
+
+    // One worker per site, staggered like real insertions. Each worker runs
+    // the identical session the headless CLI runs; the only difference is the
+    // event tap, which mirrors recorded events to the console as they happen.
+    // The tap carries bare RunEvents (the session's contract); a relay folds
+    // them into the console's Msg stream so one receiver serves both.
+    let (etx, erx) = std::sync::mpsc::channel();
+    let ctx = app.tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(e) = erx.recv() {
+            if ctx.send(Msg::Ev(e)).is_err() {
+                break;
+            }
+        }
+    });
+
+    for (i, site_state) in app.sites.iter().enumerate() {
+        let site = site_state.site;
+        let recipe = recipe.clone();
+        let scenario = app.scenario;
+        let run_id = app.run_id.clone();
+        let tx = app.tx.clone();
+        let etx_i = etx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120 * i as u64));
+            let attempt = format!("A{site:02}");
+            let outcome = crate::session::run_recipe_live(
+                &recipe,
+                scenario,
+                Some("SIM-FIX-0001"),
+                &run_id,
+                &attempt,
+                site,
+                etx_i,
+            );
+            match outcome {
+                Ok((_, final_state)) => {
+                    let _ = tx.send(Msg::SiteDone {
+                        site,
+                        final_state: format!("{final_state:?}"),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::SiteErr {
+                        site,
+                        err: e.to_string(),
+                    });
+                }
+            }
+        });
+    }
+}
+
+/// Fold streamed events into the console and keep the run bookkeeping honest.
+fn drain(app: &mut App) {
+    loop {
+        let Some(rx) = app.rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(Msg::Ev(e)) => {
+                if let Some(s) = app.sites.iter_mut().find(|s| s.site == e.site) {
+                    s.absorb(&e);
+                }
+            }
+            Ok(Msg::SiteDone { site, final_state }) => {
+                if let Some(s) = app.sites.iter_mut().find(|s| s.site == site) {
+                    s.refresh_summary();
+                    if s.phase != Phase::Fault {
+                        s.state_text = final_state;
+                    }
+                }
+                app.finished_sites += 1;
+            }
+            Ok(Msg::SiteErr { site, err }) => {
+                if let Some(s) = app.sites.iter_mut().find(|s| s.site == site) {
+                    s.phase = Phase::Fault;
+                    s.reason = Some(err);
+                    s.refresh_summary();
+                }
+                app.finished_sites += 1;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // Every worker went away; nothing more will stream.
+                break;
+            }
+        }
+    }
+    // The run is over when every worker reported — and only then. A run that
+    // is still in flight has no journal yet: partial journals invite replaying
+    // half a fact as if it were whole.
+    if app.finished_sites > 0 && app.finished_sites >= app.total_sites && !app.journal_written {
+        app.journal_written = true;
+        let (pass, ran) = app.yield_stats();
+        app.status = format!("run complete — {pass}/{ran} sites passed");
+        // Persist what the console showed: the buffered journal is the sim
+        // contract (G2) — the same allowance `bpic run --buffered` makes.
+        if let Err(e) = write_journal(app) {
+            app.status = format!("run complete, but journal write failed: {e}");
+        }
+    }
+}
+
+fn write_journal(app: &mut App) -> Result<()> {
+    use bpic_station_io::Journal;
+    let path = std::env::current_dir()?.join(format!("bpic-tui-{}.jsonl", app.run_id));
+    let journal = Journal::open_buffered(&path)?;
+    for e in app.all_events() {
+        journal.append(e)?;
+    }
+    app.status = format!("run complete — journal: {}", path.display());
+    Ok(())
+}
+
+/// Load a finished journal into the console (read-only view; no run possible
+/// from replayed events — the console says so in the status line).
+fn load_journal(app: &mut App, path: &std::path::Path) -> Result<()> {
+    let events = bpic_station_io::Journal::open_buffered(path)?.replay()?;
+    for e in &events {
+        if let Some(s) = app.sites.iter_mut().find(|s| s.site == e.site) {
+            s.absorb(e);
+        }
+    }
+    for s in app.sites.iter_mut() {
+        s.refresh_summary();
+        if !s.events.is_empty() {
+            s.phase = if s.reason.is_some() {
+                Phase::Fault
+            } else {
+                Phase::Done
+            };
+        }
+    }
+    app.run_id = events
+        .first()
+        .map(|e| e.run_id.clone())
+        .unwrap_or_else(|| "(unknown)".into());
+    app.journal_path = Some(path.to_path_buf());
+    app.status = format!("replaying {} — read-only", path.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------- event loop
+
+fn setup_terminal() -> std::io::Result<Terminal<CrosstermBackend<Stdout>>> {
+    enable_raw_mode()?;
+    let mut out = std::io::stdout();
+    execute!(out, EnterAlternateScreen)?;
+    out.flush()?;
+    Terminal::new(CrosstermBackend::new(out))
+}
+
+fn teardown_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> std::io::Result<()> {
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()
+}
+
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    recipe: &IrRecipe,
+) -> Result<()> {
+    loop {
+        drain(app);
+        terminal.draw(|f| draw::frame(app, f)).map_err(io_err)?;
+
+        // A short poll keeps the UI responsive while events stream in.
+        if !event::poll(Duration::from_millis(50)).map_err(io_err)? {
+            continue;
+        }
+        let Event::Key(key) = event::read().map_err(io_err)? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc if !app.help => break,
+            KeyCode::Char('?') | KeyCode::F(1) => app.help = !app.help,
+            KeyCode::Tab => {
+                let i = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);
+                app.view = View::ALL[(i + 1) % View::ALL.len()];
+                app.scroll = 0;
+            }
+            KeyCode::Char(c @ '1'..='5') => {
+                app.view = View::ALL[(c as u8 - b'1') as usize];
+                app.scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => match app.view {
+                View::Dashboard => app.selected = (app.selected + 1).min(app.sites.len() - 1),
+                _ => app.scroll = app.scroll.saturating_add(1),
+            },
+            KeyCode::Up | KeyCode::Char('k') => match app.view {
+                View::Dashboard => app.selected = app.selected.saturating_sub(1),
+                _ => app.scroll = app.scroll.saturating_sub(1),
+            },
+            KeyCode::PageDown => app.scroll = app.scroll.saturating_add(10),
+            KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(10),
+            KeyCode::Char('g') => app.scroll = 0,
+            KeyCode::Char('G') => app.scroll = u16::MAX,
+            KeyCode::Char('f') => app.follow = !app.follow,
+            KeyCode::Char('r') if !app.running() => start_run(app, recipe),
+            KeyCode::Char('s') if !app.running() => app.cycle_scenario(),
+            KeyCode::Char('x') if !app.running() => app.reset(),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn io_err(e: std::io::Error) -> bpic_domain::Error {
+    Box::new(e)
+}

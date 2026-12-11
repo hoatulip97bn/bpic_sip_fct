@@ -56,7 +56,10 @@ pub fn classify(cmd: &str) -> Verdict {
     if c.is_empty() {
         return Verdict::Denied("empty command");
     }
-    if READ_ONLY_ALLOWLIST.iter().any(|a| a.eq_ignore_ascii_case(c)) {
+    if READ_ONLY_ALLOWLIST
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(c))
+    {
         return Verdict::Allowed;
     }
     let lower = c.to_ascii_lowercase();
@@ -354,9 +357,7 @@ fn live(req: &UartTestRequest, cmds: &[String]) -> Report {
     )];
     lines.extend(gate_lines);
     if sendable == 0 {
-        lines.push(
-            "nothing to send: every requested command was refused or skipped".to_string(),
-        );
+        lines.push("nothing to send: every requested command was refused or skipped".to_string());
         return Report {
             lines,
             outcome: Outcome::Diagnostics,
@@ -549,7 +550,10 @@ mod tests {
             "tt_mcu_cnt_add",
             "tt_baudrate_pc_sel_230400",
         ] {
-            assert!(matches!(classify(c), Verdict::Denied(_)), "{c} must be denied");
+            assert!(
+                matches!(classify(c), Verdict::Denied(_)),
+                "{c} must be denied"
+            );
         }
     }
 
@@ -582,7 +586,9 @@ mod tests {
         assert_eq!(blocked2, 1);
         assert_eq!(lines2.len(), 2);
         // … but never tt_rst.
-        assert!(lines2.iter().any(|l| l.contains("REFUSED") && l.contains("tt_rst")));
+        assert!(lines2
+            .iter()
+            .any(|l| l.contains("REFUSED") && l.contains("tt_rst")));
     }
 
     #[test]
@@ -606,11 +612,19 @@ mod tests {
             b"\r\ntt_brddetect\r\nboard_detect=0\r\nfixture_done" as &[u8],
         ]);
         let mut r = reader();
-        let out = exchange(&mut port, &mut r, "tt_brddetect", Duration::from_millis(500));
+        let out = exchange(
+            &mut port,
+            &mut r,
+            "tt_brddetect",
+            Duration::from_millis(500),
+        );
         assert!(out.ok, "{:?}", out.error);
         assert_eq!(port.written[0], b"tt_brddetect\r\n");
         assert_eq!(out.completion.as_deref(), Some("fixture_done"));
-        assert_eq!(out.fields, vec![("board_detect".to_string(), "0".to_string())]);
+        assert_eq!(
+            out.fields,
+            vec![("board_detect".to_string(), "0".to_string())]
+        );
         assert!(out.bytes > 0);
     }
 
@@ -635,7 +649,12 @@ mod tests {
         let mut port = ScriptedPort::with_chunks(vec![]);
         let mut r = reader();
         let start = Instant::now();
-        let out = exchange(&mut port, &mut r, "get_adc_value", Duration::from_millis(60));
+        let out = exchange(
+            &mut port,
+            &mut r,
+            "get_adc_value",
+            Duration::from_millis(60),
+        );
         assert!(!out.ok);
         let err = out.error.expect("timeout carries an error");
         assert!(err.contains("timeout"), "{err}");

@@ -90,6 +90,8 @@ dependencies = [
  "bpic-ui",
  "bpic-ui-profile",
  "clap",
+ "crossterm",
+ "ratatui",
  "serde",
  "serde_json",
  "serde_yaml",

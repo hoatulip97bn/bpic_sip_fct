@@ -73,6 +73,97 @@ pub fn negotiate_sdk() -> Result<bpic_plugin_host::SdkVersion> {
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })
 }
 
+/// Like [`run_recipe`], but for a live console: the run is stamped with the
+/// caller's `run_id`/`attempt_id`/`site`, and every event is mirrored to `tx`
+/// as it is recorded. The journal content rules are identical — the stream is
+/// an additive tap, never a second source of truth.
+pub fn run_recipe_live(
+    recipe: &IrRecipe,
+    scenario: Scenario,
+    expected_sn: Option<&str>,
+    run_id: &str,
+    attempt_id: &str,
+    site: u16,
+    tx: std::sync::mpsc::Sender<bpic_domain::event::RunEvent>,
+) -> Result<(Vec<bpic_domain::event::RunEvent>, State)> {
+    let negotiated = negotiate_sdk()?;
+    let mut sm = StationStateMachine::new();
+    sm.transition(State::Identify)?;
+
+    let mut sink = EventSink::new(run_id, attempt_id);
+    sink.with_sdk_version(negotiated.to_string());
+    sink.with_site(site);
+    sink.with_stream(tx);
+
+    // The run boundary is a station fact too: a console summary (and `result`)
+    // keys off started/finished, so the live session records them as well.
+    sink.emit(
+        site,
+        EventKind::RunStarted,
+        serde_json::json!({"mode": "sim", "adapter": "cyg", "scenario": format!("{:?}", scenario)}),
+    )?;
+
+    sink.emit(
+        site,
+        EventKind::StationState,
+        serde_json::json!({"state": format!("{:?}", sm.state())}),
+    )?;
+
+    let plan = StepPlan::new(recipe);
+    let mut backend = step::SimBackend {
+        session: SimCygSession::new(scenario),
+        expected_sn,
+    };
+    let result = step::execute(&plan, &mut backend, &mut sink, None)?;
+
+    // Same disposition rules as the headless run; the state events carry the
+    // site stamp too, so a console can colour each site by its own outcome.
+    if result.all_passed() {
+        sm.transition(State::Preflight)?;
+        sink.emit(
+            site,
+            EventKind::StationState,
+            serde_json::json!({"state": format!("{:?}", sm.state())}),
+        )?;
+        sink.emit(
+            site,
+            EventKind::RunFinished,
+            serde_json::json!({"final_state": format!("{:?}", sm.state())}),
+        )?;
+        return Ok((sink.events().to_vec(), sm.state()));
+    }
+    let reason = match &result.stopped_at {
+        Some((step, outcome)) => format!(
+            "step {} ({}) {}: {}",
+            step.index,
+            step.name,
+            outcome.tag(),
+            outcome.reason().unwrap_or("no reason given")
+        ),
+        None => match result.first_failure() {
+            Some(r) => r.to_string(),
+            None => "flow did not pass".to_string(),
+        },
+    };
+    sm.transition(State::Hold)?;
+    sink.emit(
+        site,
+        EventKind::StationState,
+        serde_json::json!({"state": format!("{:?}", sm.state()), "reason": reason}),
+    )?;
+    if sm.state() == State::Hold {
+        sm.transition(State::SafeDown)?;
+        sink.emit(site, EventKind::SafeDown, serde_json::json!({}))?;
+        sm.transition(State::ResultDurable)?;
+    }
+    sink.emit(
+        site,
+        EventKind::RunFinished,
+        serde_json::json!({"final_state": format!("{:?}", sm.state())}),
+    )?;
+    Ok((sink.events().to_vec(), sm.state()))
+}
+
 /// Move the station to the state the flow earned, recording why.
 ///
 /// A run that stopped is a hold, never a quiet pass: the station goes to Hold,

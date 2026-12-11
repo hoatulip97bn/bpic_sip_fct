@@ -117,6 +117,29 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Interactive station console (crossterm + ratatui): eight sim sites,
+    /// live-streamed events, per-site UART/result panes. SIM-only like `run`;
+    /// every line shown is a recorded event, and the run journals what it showed.
+    Tui {
+        /// Station profile: cyg | tt (adapter selection only)
+        #[arg(long, default_value = "cyg")]
+        profile: String,
+        /// Recipe file (identity flow family)
+        #[arg(long)]
+        recipe: PathBuf,
+        /// Initial sim scenario: ok | missing-suffix | wrong-fixture |
+        /// partial-frame | uncalibrated
+        #[arg(long, default_value = "ok")]
+        scenario: String,
+        /// How many sites the console drives
+        #[arg(long, default_value_t = 8)]
+        sites: u16,
+        #[arg(long, default_value = "R-TUI")]
+        run_id: String,
+        /// Load a finished journal into the console read-only instead of running
+        #[arg(long)]
+        replay: Option<PathBuf>,
+    },
     /// Serve the Model Context Protocol over stdio, so an agent can drive the
     /// offline surface. stdout carries the protocol only.
     Mcp,
@@ -179,6 +202,21 @@ fn real_main() -> bpic_domain::Result<()> {
             read_only: _,
         } => finish(tools::doctor(&profile)),
         Cmd::Lint { recipe, .. } => finish(tools::lint(&recipe)?),
+        Cmd::Tui {
+            profile,
+            recipe,
+            scenario,
+            sites,
+            run_id,
+            replay,
+        } => bpic::tui::run(bpic::tui::TuiArgs {
+            profile,
+            recipe,
+            scenario,
+            sites,
+            run_id,
+            replay,
+        }),
         Cmd::Run {
             mode,
             profile,

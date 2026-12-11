@@ -166,6 +166,13 @@ pub struct EventSink {
     /// it. Staged rather than stored directly so a capture that failed on the
     /// way out cannot leave a value behind as if it had been read.
     pending_value: Option<(String, Option<String>)>,
+    /// Optional live tap (TUI/monitor): every recorded event is also sent here.
+    /// Additive only — the journal is unchanged, the tap never refuses a record.
+    stream: Option<std::sync::mpsc::Sender<RunEvent>>,
+    /// Optional site stamp override: events recorded by a shared executor are
+    /// re-stamped to the site this sink belongs to, so a multi-site console can
+    /// group events without rewriting them afterwards.
+    site: Option<u16>,
 }
 
 impl EventSink {
@@ -174,6 +181,8 @@ impl EventSink {
             ev: EventBuilder::new(run_id, attempt_id),
             events: Vec::new(),
             pending_value: None,
+            stream: None,
+            site: None,
         }
     }
 
@@ -186,6 +195,8 @@ impl EventSink {
             ev: EventBuilder::with_clock(run_id, attempt_id, clock),
             events: Vec::new(),
             pending_value: None,
+            stream: None,
+            site: None,
         }
     }
 
@@ -210,9 +221,25 @@ impl EventSink {
         kind: EventKind,
         payload: serde_json::Value,
     ) -> Result<&RunEvent> {
-        let e = self.ev.event(site, kind, payload);
-        self.events.push(e);
+        let e = self.ev.event(self.site.unwrap_or(site), kind, payload);
+        self.events.push(e.clone());
+        if let Some(tx) = &self.stream {
+            // A dead tap (UI gone) must never break the journal.
+            let _ = tx.send(e);
+        }
         Ok(self.events.last().expect("just pushed"))
+    }
+
+    /// Attach a live tap: recorded events are mirrored to `tx` as they happen.
+    pub fn with_stream(&mut self, tx: std::sync::mpsc::Sender<RunEvent>) -> &mut Self {
+        self.stream = Some(tx);
+        self
+    }
+
+    /// Stamp every event from this sink as belonging to `site`.
+    pub fn with_site(&mut self, site: u16) -> &mut Self {
+        self.site = Some(site);
+        self
     }
 
     pub fn events(&self) -> &[RunEvent] {

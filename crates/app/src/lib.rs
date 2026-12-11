@@ -9,6 +9,8 @@ pub mod session;
 /// The step executor: recipe → steps → events.
 pub mod step;
 pub mod tools;
+/// The interactive station console (`bpic tui`).
+pub mod tui;
 pub mod uart_log;
 /// Live UART probe for the WIB fixture port (`uart-test` subcommand).
 /// Engineering evidence gathering only — see the module docs for the gate.

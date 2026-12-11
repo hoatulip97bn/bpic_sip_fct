@@ -23,6 +23,8 @@ bpic-plugin-host = { workspace = true }
 bpic-ui-profile = { workspace = true }
 bpic-mcp = { workspace = true }
 bpic-ui = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
 
 [dev-dependencies]
 serde_yaml = { workspace = true }
