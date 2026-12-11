@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use bpic::tools::{self, Outcome, Report};
+use bpic::uart_log;
 
 #[derive(Parser)]
 #[command(
@@ -67,6 +68,14 @@ enum Cmd {
         /// result must survive a power cut (G2).
         #[arg(long)]
         buffered: bool,
+        /// Write the human-readable per-step UART log here. Defaults to the
+        /// journal path plus `.uart.log`.
+        #[arg(long)]
+        uart_log: Option<PathBuf>,
+        /// Step-through debug: pause before each step and wait for the operator.
+        /// Sim only. Anything other than an explicit continue/stop is refused.
+        #[arg(long)]
+        step: bool,
     },
     /// Replay a journal: same parser, no transmission (plan §4).
     Replay { journal: PathBuf },
@@ -93,6 +102,20 @@ enum Cmd {
     },
     /// Validate an editable handler profile (G4); never talks to a handler.
     HandlerCheck { profile: PathBuf },
+    /// Print the per-step UART log derived from a journal. Read-only.
+    UartLog {
+        journal: PathBuf,
+        /// Write it here instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// What a run amounted to, from its journal: counts, first failure, verdict.
+    Result {
+        journal: PathBuf,
+        /// Write the summary here as well as stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Serve the Model Context Protocol over stdio, so an agent can drive the
     /// offline surface. stdout carries the protocol only.
     Mcp,
@@ -136,13 +159,23 @@ fn real_main() -> bpic_domain::Result<()> {
             handler,
             ui,
             buffered,
+            uart_log,
+            step,
         } => {
             let scenario = bpic::scenario_from(&scenario)?;
             let expected = std::env::var("BPIC_EXPECTED_FIXTURE_SN").ok();
             // One durable path shared with the integration tests and the MCP
             // server: preflight (G2/X1), pinned manifest (G1/G7), journaled
             // events under bounded trace accounting (G9).
-            finish(tools::run(&bpic::durable::RunRequest {
+            let step_mode = if step {
+                bpic::durable::StepMode::StepByStep {
+                    input: Box::new(std::io::stdin().lock()),
+                    out: Box::new(std::io::stderr()),
+                }
+            } else {
+                bpic::durable::StepMode::Run
+            };
+            finish(tools::run(bpic::durable::RunRequest {
                 run_id: &run_id,
                 mode: &mode,
                 adapter: &profile,
@@ -153,6 +186,10 @@ fn real_main() -> bpic_domain::Result<()> {
                 expected_sn: expected.as_deref(),
                 journal: &journal,
                 buffered,
+                // Default: derived from the journal, so a run always leaves a
+                // log an operator can tail without passing two flags.
+                uart_log: Some(uart_log.as_deref().unwrap_or(&uart_log::path_for(&journal))),
+                step_mode,
             })?)
         }
         Cmd::Replay { journal } => finish(tools::replay(&journal)?),
@@ -170,6 +207,17 @@ fn real_main() -> bpic_domain::Result<()> {
             height,
         )?),
         Cmd::HandlerCheck { profile } => finish(tools::handler_check(&profile)?),
+        Cmd::UartLog { journal, out } => match out {
+            Some(o) => finish(tools::uart_log_to(&journal, &o)?),
+            None => finish(tools::uart_log(&journal)?),
+        },
+        Cmd::Result { journal, out } => {
+            let report = tools::result(&journal)?;
+            if let Some(o) = out {
+                std::fs::write(&o, report.text())?;
+            }
+            finish(report)
+        }
     }
 }
 

@@ -3,11 +3,26 @@
 
 pub mod durable;
 pub mod mcp;
+pub mod result;
 pub mod session;
+/// The step executor: recipe → steps → events.
+pub mod step;
 pub mod tools;
+pub mod uart_log;
 
 /// Capability keys the R1 engine recognizes (flow lint allow-list).
-pub const R1_CAPABILITIES: &[&str] = &["fixture.identity.read", "chip.identity.read"];
+///
+/// The executor refuses anything not listed here, so this list is also the
+/// statement of what the build can actually do — not what a recipe may wish for.
+pub const R1_CAPABILITIES: &[&str] = &[
+    "fixture.identity.read",
+    "chip.identity.read",
+    "calibration.status.read",
+];
+
+/// Validation rules the R1 executor can apply (flow lint is capability-only;
+/// `tools::lint` checks both lists so an unknown rule cannot reach a journal).
+pub const R1_RULES: &[&str] = &["station_profile.expected_fixture", "calibration.required"];
 
 /// Map CLI scenario names to sim scenarios.
 pub fn scenario_from(name: &str) -> Result<bpic_sim::Scenario, String> {
@@ -17,6 +32,7 @@ pub fn scenario_from(name: &str) -> Result<bpic_sim::Scenario, String> {
         "missing-suffix" => Ok(Scenario::MissingSuffix),
         "wrong-fixture" => Ok(Scenario::WrongFixture),
         "partial-frame" => Ok(Scenario::PartialFrame),
+        "uncalibrated" => Ok(Scenario::Uncalibrated),
         other => Err(format!("unknown scenario {other}")),
     }
 }

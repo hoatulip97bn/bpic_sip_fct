@@ -1,100 +1,184 @@
-//! Headless identity session shared by CLI run and integration tests.
+//! Headless run session shared by the CLI, the MCP tools and the tests.
+//!
+//! The session owns the *station lifecycle* (identify → preflight/hold →
+//! safe-down → result durable) and delegates the *work* to [`crate::step`], the
+//! executor that turns a compiled recipe into journaled steps. Keeping the two
+//! apart is what makes a recipe more than a lint target: the steps a run
+//! performs are the steps the recipe says, in the recipe's order, with the
+//! recipe's own names in the journal.
 
-use bpic_domain::event::{EventBuilder, EventKind};
+use bpic_domain::event::EventKind;
 use bpic_domain::Result;
-use bpic_hal::IdentitySource;
-use bpic_plugin_host::{negotiate, SdkVersion, SupportedRange};
+use bpic_flow::IrRecipe;
 use bpic_runtime::{State, StationStateMachine};
 use bpic_sim::{Scenario, SimCygSession};
 
-fn engine_sdk_range() -> SupportedRange {
-    SupportedRange {
-        min: SdkVersion::new(1, 0),
-        max: SdkVersion::new(1, 0),
+use crate::step::{self, EventSink, FlowResult, StepGate, StepPlan};
+
+fn engine_sdk_range() -> bpic_plugin_host::SupportedRange {
+    bpic_plugin_host::SupportedRange {
+        min: bpic_plugin_host::SdkVersion::new(1, 0),
+        max: bpic_plugin_host::SdkVersion::new(1, 0),
     }
 }
 
-fn sim_worker_sdk() -> SdkVersion {
-    SdkVersion::new(1, 0)
+fn sim_worker_sdk() -> bpic_plugin_host::SdkVersion {
+    bpic_plugin_host::SdkVersion::new(1, 0)
 }
 
-/// Run the identity flow headlessly and return journal events
-/// (plan §6 first engineering increment, automated).
+/// Run a compiled recipe headlessly and return the journal events plus the
+/// state the station ended in.
+///
+/// `gate` may stop the run between steps (the step-through debug gate); it is
+/// `None` for an ordinary run.
+pub fn run_recipe(
+    recipe: &IrRecipe,
+    scenario: Scenario,
+    expected_sn: Option<&str>,
+    gate: Option<&mut dyn StepGate>,
+) -> Result<(Vec<bpic_domain::event::RunEvent>, State)> {
+    // G1: negotiate the SDK range BEFORE any production event is accepted.
+    let negotiated = negotiate_sdk()?;
+    let mut sm = StationStateMachine::new();
+    sm.transition(State::Identify)?;
+
+    let mut sink = EventSink::new("R-TEST", "A1");
+    sink.with_sdk_version(negotiated.to_string());
+
+    // The station is in Identify before any recipe step runs: the state change
+    // is a fact about the station, not about a step.
+    sink.emit(
+        0,
+        EventKind::StationState,
+        serde_json::json!({"state": format!("{:?}", sm.state())}),
+    )?;
+
+    let plan = StepPlan::new(recipe);
+    let mut backend = step::SimBackend {
+        session: SimCygSession::new(scenario),
+        expected_sn,
+    };
+    let result = step::execute(&plan, &mut backend, &mut sink, gate)?;
+
+    apply_outcome(&mut sm, &mut sink, &result)?;
+    Ok((sink.events().to_vec(), sm.state()))
+}
+
+/// G1 negotiation, isolated so the failure mode has one home.
+///
+/// Public because the run manifest pins the negotiated version *before* any
+/// event exists: the manifest is written first, and it must not invent the value.
+pub fn negotiate_sdk() -> Result<bpic_plugin_host::SdkVersion> {
+    bpic_plugin_host::negotiate(&engine_sdk_range(), &sim_worker_sdk())
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })
+}
+
+/// Move the station to the state the flow earned, recording why.
+///
+/// A run that stopped is a hold, never a quiet pass: the station goes to Hold,
+/// says why, and is safed down. That is the same disposition the identity
+/// mismatch always had — the executor just decides it from the flow now.
+fn apply_outcome(
+    sm: &mut StationStateMachine,
+    sink: &mut EventSink,
+    result: &FlowResult,
+) -> Result<()> {
+    if result.all_passed() {
+        sm.transition(State::Preflight)?;
+        return Ok(());
+    }
+    let reason = match &result.stopped_at {
+        Some((step, outcome)) => format!(
+            "step {} ({}) {}: {}",
+            step.index,
+            step.name,
+            outcome.tag(),
+            outcome.reason().unwrap_or("no reason given")
+        ),
+        None => match result.first_failure() {
+            Some(r) => r.to_string(),
+            None => "flow did not pass".to_string(),
+        },
+    };
+    sm.transition(State::Hold)?;
+    sink.emit(
+        0,
+        EventKind::StationState,
+        serde_json::json!({"state": format!("{:?}", sm.state()), "reason": reason}),
+    )?;
+    if sm.state() == State::Hold {
+        sm.transition(State::SafeDown)?;
+        sink.emit(0, EventKind::SafeDown, serde_json::json!({}))?;
+        sm.transition(State::ResultDurable)?;
+    }
+    Ok(())
+}
+
+/// The recipe the shipped examples author, for callers that only have a path.
+///
+/// Kept here so the CLI, the MCP tools and the tests all compile the same file
+/// the same way rather than each finding their own copy.
+pub fn load_recipe(path: &std::path::Path) -> Result<IrRecipe> {
+    let src = std::fs::read_to_string(path)?;
+    let recipes = bpic_flow::compile_yaml(&src)?;
+    // Any recipe id, first one in the file: the run executes the recipe the file
+    // names, not a hard-coded one. `bpic lint` checks the same file.
+    recipes
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("recipe file defines no recipe: {}", path.display()).into())
+}
+
+/// Run the shipped identity example, for tests and for the offline happy path.
+///
+/// Compiles the shipped example recipe, so what this exercises is the recipe a
+/// station would run, not a second copy of it in Rust.
 pub fn run_identity_session(
     scenario: Scenario,
     expected_sn: Option<&str>,
 ) -> Result<(Vec<bpic_domain::event::RunEvent>, State)> {
-    // G1: negotiate the SDK range BEFORE any production event is accepted.
-    let negotiated = negotiate(&engine_sdk_range(), &sim_worker_sdk())?;
-    let mut sm = StationStateMachine::new();
-    sm.transition(State::Identify)?;
-    let mut sim = SimCygSession::new(scenario);
-    let mut ev = EventBuilder::new("R-TEST", "A1");
-    ev.with_sdk_version(negotiated.to_string());
-    let mut events = Vec::new();
+    let recipe = load_recipe(&example_recipe())?;
+    run_recipe(&recipe, scenario, expected_sn, None)
+}
 
-    events.push(ev.event(
-        0,
-        EventKind::StationState,
-        serde_json::json!({"state": format!("{:?}", sm.state())}),
-    ));
-    match sim.fixture_identity() {
-        Ok(id) => {
-            events.push(ev.event(
-                0,
-                EventKind::CommandTx,
-                serde_json::json!({"cmd": "FIXTURE_SN"}),
-            ));
-            events.push(ev.event(
-                0,
-                EventKind::CommandRx,
-                serde_json::json!({"raw": id.raw_response}),
-            ));
-            events.push(ev.event(
-                0,
-                EventKind::Measurement,
-                serde_json::json!({"key": "fixture.identity", "value": id.serial,
-                    "firmware": id.firmware}),
-            ));
-            let ok = expected_sn.is_none_or(|e| e == id.serial);
-            events.push(ev.event(
-                0,
-                EventKind::Verdict,
-                serde_json::json!({"key": "fixture.identity",
-                    "verdict": if ok { "pass" } else { "fail" },
-                    "expected": expected_sn, "actual": id.serial}),
-            ));
-            if ok {
-                sm.transition(State::Preflight)?;
-            } else {
-                sm.transition(State::Hold)?;
-                events.push(ev.event(
-                    0,
-                    EventKind::StationState,
-                    serde_json::json!({"state": format!("{:?}", sm.state()),
-                        "reason": "fixture identity mismatch"}),
-                ));
-            }
-        }
-        Err(e) => {
-            events.push(ev.event(
-                0,
-                EventKind::ErrorRaised,
-                serde_json::json!({"error": e.to_string()}),
-            ));
-            sm.transition(State::Hold)?;
-            events.push(ev.event(
-                0,
-                EventKind::StationState,
-                serde_json::json!({"state": format!("{:?}", sm.state()),
-                    "reason": "identity read failed"}),
-            ));
-        }
+/// Path to the shipped example recipe, resolved from the workspace root.
+pub fn example_recipe() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/recipes/fixture_identity.yaml")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_example_recipe_compiles_and_runs() {
+        let (events, state) = run_identity_session(Scenario::Ok, Some("SIM-FIX-0001")).unwrap();
+        assert_eq!(state, State::Preflight);
+        assert!(events.iter().any(|e| e.kind_tag() == "step_begin"));
     }
-    if sm.state() == State::Hold {
-        sm.transition(State::SafeDown)?;
-        events.push(ev.event(0, EventKind::SafeDown, serde_json::json!({})));
-        sm.transition(State::ResultDurable)?;
+
+    #[test]
+    fn a_recipe_the_build_cannot_run_never_reaches_the_station() {
+        // An unknown capability must stop the run before a state change is
+        // recorded as a pass, and the refusal must say which capability.
+        let src = std::fs::read_to_string(example_recipe()).unwrap();
+        let src = src.replace("fixture.identity.read", "laser.trim");
+        let recipes = bpic_flow::compile_yaml(&src).unwrap();
+        let recipe = recipes.into_iter().next().unwrap();
+        let (events, state) = run_recipe(&recipe, Scenario::Ok, None, None).unwrap();
+        assert_ne!(state, State::Preflight);
+        let refused = events
+            .iter()
+            .find(|e| e.kind_tag() == "step_end")
+            .expect("the step boundary is recorded even when it refuses");
+        assert_eq!(refused.payload["outcome"], "refused");
+        assert!(
+            refused.payload["reason"]
+                .as_str()
+                .unwrap()
+                .contains("laser.trim"),
+            "{refused:?}"
+        );
     }
-    Ok((events, sm.state()))
 }

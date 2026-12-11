@@ -225,6 +225,42 @@ pub fn from_events(events: &[RunEvent]) -> RunView {
                     view.alerts.push(format!("site {}: {msg}", e.site));
                 }
             }
+            // Step boundaries carry the name a step is known by. The row shows
+            // the name, so the operator can tell which step a value came from
+            // without the colour doing any of the work.
+            EventKind::StepBegin => {
+                if let Some(name) = e.payload.get("step").and_then(|v| v.as_str()) {
+                    upsert_site(&mut view, e.site, |row| {
+                        row.current_test = name.to_string();
+                        row.value_fresh = false;
+                    });
+                }
+            }
+            EventKind::StepSkipped => {
+                let name = e
+                    .payload
+                    .get("step")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                upsert_site(&mut view, e.site, |row| {
+                    row.skipped = true;
+                    if !name.is_empty() {
+                        row.current_test = name;
+                    }
+                });
+            }
+            EventKind::StepEnd => {
+                // A step that did not pass leaves its reason on the row; a step
+                // that passed changes nothing the operator already knows.
+                let outcome = e.payload.get("outcome").and_then(|v| v.as_str());
+                if matches!(outcome, Some("fail") | Some("refused") | Some("not_run")) {
+                    if let Some(reason) = e.payload.get("reason").and_then(|v| v.as_str()) {
+                        view.alerts.push(format!("site {}: {reason}", e.site));
+                    }
+                    view.safety = Health::Fault;
+                }
+            }
             EventKind::CommandRx
             | EventKind::CommandTx
             | EventKind::RunStarted

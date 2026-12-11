@@ -2,7 +2,7 @@
 //!
 //! The published set is the whole R1 offline surface, and nothing more:
 //!
-//! - **Ten read-only tools** that measure, validate, or render. They cannot
+//! - **Twelve read-only tools** that measure, validate, or render. They cannot
 //!   change anything on the station, so a client may run them without asking a
 //!   human first.
 //! - **One writing tool**, `run_sim`, which creates a journal and a manifest.
@@ -93,11 +93,14 @@ impl ToolProvider for Provider {
     }
 
     fn instructions(&self) -> &'static str {
-        "BPIC semiconductor test station, R1 offline slice. Ten read-only tools \
-         inspect, validate, and render; `run_sim` executes a recipe in \
-         simulation and writes a journal plus a manifest. There is no transmit, \
-         hold, or abort tool: no live I/O path is compiled into this build, so \
-         nothing here can move hardware. Preferring `storage_preflight` before \
+        "BPIC semiconductor test station, R1 offline slice. Twelve read-only \
+         tools inspect, validate, and render; `run_sim` executes a recipe in \
+         simulation and writes a journal plus a manifest. `result_summary` and \
+         `uart_log` report what a journal amounted to and read it as an \
+         operator would. There is no transmit, hold, abort, or calibration tool: \
+         no live I/O path is compiled into this build, so nothing here can move \
+         hardware. Step-through debugging is also absent: it needs a human at a \
+         terminal, which a server does not have. Preferring `storage_preflight` before \
          `run_sim` tells you whether a run could be recorded before attempting \
          one. Every tool returns the same text the `bpic` CLI prints, so what \
          you read here is what an operator would see."
@@ -208,6 +211,30 @@ impl ToolProvider for Provider {
                 read_only: true,
             },
             ToolDef {
+                name: "uart_log",
+                description: "The per-step UART log derived from a journal: one line per event, \
+                              labelled with the step it belongs to. This is the view an operator \
+                              debugs with; the journal stays authoritative. Read-only: it returns \
+                              text and writes no file.",
+                input_schema: obj(
+                    json!({"journal_path": {"type": "string", "description": "Path to the .jsonl journal"}}),
+                    &["journal_path"],
+                ),
+                read_only: true,
+            },
+            ToolDef {
+                name: "result_summary",
+                description: "What a run amounted to, from its journal: verdict (pass / fail / \
+                              refused / incomplete), per-outcome step counts, the first step that \
+                              did not pass and why, and the final state. An empty or truncated \
+                              journal reports `incomplete`, never a pass.",
+                input_schema: obj(
+                    json!({"journal_path": {"type": "string", "description": "Path to the .jsonl journal"}}),
+                    &["journal_path"],
+                ),
+                read_only: true,
+            },
+            ToolDef {
                 name: "storage_preflight",
                 description: "Measure whether durable storage could accept a journal at a path, \
                               without creating anything. Ask this before `run_sim`: a lost mount \
@@ -231,12 +258,13 @@ impl ToolProvider for Provider {
                         "recipe_path": {"type": "string", "description": "Recipe YAML defining 'fixture.identity'"},
                         "journal_path": {"type": "string", "description": "Where to write the journal"},
                         "run_id": {"type": "string", "default": "R-LOCAL"},
-                        "scenario": {"type": "string", "enum": ["ok", "missing-suffix", "wrong-fixture", "partial-frame"], "default": "ok"},
+                        "scenario": {"type": "string", "enum": ["ok", "missing-suffix", "wrong-fixture", "partial-frame", "uncalibrated"], "default": "ok"},
                         "adapter": {"type": "string", "enum": ["cyg", "tt"], "default": "cyg"},
                         "expected_sn": {"type": "string", "description": "Expected fixture serial; defaults to BPIC_EXPECTED_FIXTURE_SN"},
                         "handler_path": {"type": "string", "description": "Handler profile to pin in the manifest"},
                         "ui_path": {"type": "string", "description": "UI layout profile to pin in the manifest"},
                         "buffered": {"type": "boolean", "default": false, "description": "Skip fsync. Debug/replay only: the run's result may not survive a power cut."},
+                        "uart_log_path": {"type": "string", "description": "Where to write the human-readable per-step UART log. Omit to skip it."},
                     }),
                     &["recipe_path", "journal_path"],
                 ),
@@ -279,6 +307,12 @@ impl ToolProvider for Provider {
             }
             "diff_journals" => tools::diff(&arg_path(args, "a")?, &arg_path(args, "b")?)
                 .map_err(|e| e.to_string())?,
+            "uart_log" => {
+                tools::uart_log(&arg_path(args, "journal_path")?).map_err(|e| e.to_string())?
+            }
+            "result_summary" => {
+                tools::result(&arg_path(args, "journal_path")?).map_err(|e| e.to_string())?
+            }
             "storage_preflight" => {
                 tools::storage_preflight(&arg_path(args, "path")?).map_err(|e| e.to_string())?
             }
@@ -293,9 +327,10 @@ impl ToolProvider for Provider {
                 .map_err(|e| bad_arg("scenario", &e))?;
                 let expected_sn = opt_str(args, "expected_sn")?;
                 let from_env = std::env::var("BPIC_EXPECTED_FIXTURE_SN").ok();
+                let uart_log_path = opt_str(args, "uart_log_path")?;
                 let handler = opt_path(args, "handler_path")?;
                 let ui = opt_path(args, "ui_path")?;
-                tools::run(&durable::RunRequest {
+                tools::run(durable::RunRequest {
                     run_id: &run_id,
                     mode: "sim",
                     adapter: &adapter,
@@ -307,6 +342,10 @@ impl ToolProvider for Provider {
                     expected_sn: expected_sn.as_deref().or(from_env.as_deref()),
                     journal: &journal,
                     buffered: opt_bool(args, "buffered")?,
+                    // Step-through is not exposed here on purpose: a paused run
+                    // needs a terminal, and this server has no human on one.
+                    uart_log: uart_log_path.as_deref().map(std::path::Path::new),
+                    step_mode: durable::StepMode::Run,
                 })
                 .map_err(|e| e.to_string())?
             }

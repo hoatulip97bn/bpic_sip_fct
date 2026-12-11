@@ -48,7 +48,10 @@
         "error_raised",
         "safe_down",
         "trace_evicted",
-        "storage_refused"
+        "storage_refused",
+        "step_begin",
+        "step_end",
+        "step_skipped"
       ]
     },
     "ts_mono_ms": {
@@ -65,7 +68,8 @@
       "default": false
     },
     "payload": {
-      "type": "object"
+      "type": "object",
+      "description": "Per-kind typed JSON. Events emitted inside a step also carry \"step\" (the step name) and \"step_index\" (0-based recipe position), so a journal can be grouped by step without inferring grouping from ordering."
     },
     "sdk_version": {
       "type": "string",

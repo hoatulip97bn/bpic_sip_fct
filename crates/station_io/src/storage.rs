@@ -28,9 +28,12 @@ pub trait FreeSpaceProbe {
 ///
 /// * unix — `statvfs(2)`, using `f_bavail * f_frsize`: bytes the station account
 ///   can actually write, not `f_bfree`, which counts root-reserved blocks.
-/// * windows — **not wired**: `GetDiskFreeSpaceExW` lands with the native MSVC
-///   pipeline (X1). Until then it reports `None`, so production preflight fails
-///   closed instead of assuming there is room.
+/// * windows — `GetDiskFreeSpaceExW`, using the *caller-available* figure for
+///   the same reason: a station account with a quota must be refused, not told
+///   the volume looks roomy.
+///
+/// Either platform that cannot be answered reports `None`, so production
+/// preflight fails closed instead of assuming there is room.
 #[derive(Debug, Default)]
 pub struct OsProbe;
 
@@ -64,14 +67,78 @@ impl FreeSpaceProbe for OsProbe {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows free-space probe (X1 wiring).
+///
+/// Declared directly rather than pulled from `windows-sys`: this is one call,
+/// the workspace builds offline, and the signature is small enough to keep the
+/// unsafe surface auditable in one place instead of adding a dependency whose
+/// only job here is this declaration.
+#[cfg(windows)]
+mod win32 {
+    #![allow(dead_code)]
+
+    use std::path::Path;
+
+    use super::FreeSpaceProbe;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available_to_caller: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    impl FreeSpaceProbe for super::OsProbe {
+        fn free_bytes(&self, path: &Path) -> Option<u64> {
+            use std::os::windows::ffi::OsStrExt;
+
+            // Wide, NUL-terminated, and *lossless*: a path the OS cannot name is
+            // a path whose free space we did not measure, so it is `None`.
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return None;
+            }
+            wide.push(0);
+
+            // The other two out-params are ignored but must be valid storage:
+            // the API writes all four unconditionally.
+            let mut available = 0u64;
+            let mut total = 0u64;
+            let mut volume_free = 0u64;
+
+            // SAFETY: `wide` is a NUL-terminated buffer of `u16` (the Windows
+            // `WCHAR` width) with no interior NUL, and it outlives the call.
+            // The three pointers are to distinct, live, 8-byte-aligned `u64`
+            // locals, which is what `ULARGE_INTEGER` requires; nothing else is
+            // reachable through them and no Rust invariant depends on their
+            // previous contents.
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut volume_free)
+            };
+            // BOOL: zero means failure, and a failure is "unknown", never 0 free.
+            if ok == 0 {
+                return None;
+            }
+            Some(available)
+        }
+
+        fn source(&self) -> &'static str {
+            "GetDiskFreeSpaceExW"
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 impl FreeSpaceProbe for OsProbe {
     fn free_bytes(&self, _path: &Path) -> Option<u64> {
-        None // X1: GetDiskFreeSpaceExW; failing closed is the plan's rule.
+        None // Unknown platform: failing closed is the plan's rule.
     }
 
     fn source(&self) -> &'static str {
-        "unavailable (X1: GetDiskFreeSpaceExW pending)"
+        "unavailable (no free-space probe for this platform)"
     }
 }
 
@@ -380,23 +447,41 @@ mod tests {
 
     #[test]
     fn os_probe_answers_or_fails_closed() {
-        // On unix the probe reports real free space; elsewhere it reports None
-        // so production preflight fails closed (X1).
+        // Where a probe is wired it reports real free space; where none is,
+        // it reports None so production preflight fails closed (X1).
         let dir = std::env::temp_dir();
         let free = OsProbe.free_bytes(&dir);
-        if cfg!(unix) {
-            assert!(
-                free.is_some_and(|f| f > 0),
-                "statvfs reported {free:?} bytes"
-            );
-            assert_eq!(OsProbe.source(), "statvfs");
-        } else {
-            // Unwired platform: None is the contract, preflight fails closed.
-            assert!(
+        match (cfg!(unix), cfg!(windows)) {
+            (true, _) => {
+                assert!(
+                    free.is_some_and(|f| f > 0),
+                    "statvfs reported {free:?} bytes"
+                );
+                assert_eq!(OsProbe.source(), "statvfs");
+            }
+            (_, true) => {
+                assert!(
+                    free.is_some_and(|f| f > 0),
+                    "GetDiskFreeSpaceExW reported {free:?} bytes"
+                );
+                assert_eq!(OsProbe.source(), "GetDiskFreeSpaceExW");
+            }
+            _ => assert!(
                 free.is_none(),
                 "unwired platforms must not guess free space"
-            );
+            ),
         }
+    }
+
+    /// A path that cannot exist is how a lost mount arrives. The probe must say
+    /// "unknown" rather than report the free space of some other volume.
+    #[test]
+    fn os_probe_does_not_answer_for_a_path_that_is_not_there() {
+        let absent = std::path::Path::new("/definitely/not/a/mount/point");
+        assert!(
+            OsProbe.free_bytes(absent).is_none(),
+            "a missing mount must not be measured as its parent"
+        );
     }
 
     #[test]

@@ -5,9 +5,10 @@
 //! exercise the same code path a station run takes — the duplication that let
 //! the two drift apart is gone.
 
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use bpic_domain::event::{EventBuilder, EventKind};
+use bpic_domain::event::{EventBuilder, EventKind, RunEvent};
 use bpic_domain::Result;
 use bpic_sim::Scenario;
 use bpic_station_io::manifest::{sha256_bytes, BundleRef, RuntimeManifest, StorageEvidence};
@@ -16,7 +17,7 @@ use bpic_station_io::storage::{
 };
 use bpic_station_io::Journal;
 
-use crate::session;
+use crate::{result, session, step, uart_log};
 
 /// Manifest schema this engine writes; a reader rejects anything else (G1).
 pub const RUNTIME_MANIFEST_SCHEMA: u32 = 1;
@@ -69,6 +70,10 @@ pub fn exit_code(err: &bpic_domain::Error) -> u8 {
 pub struct RunReport {
     pub journal: PathBuf,
     pub manifest: PathBuf,
+    /// The per-step UART log, when one was written.
+    pub uart_log: Option<PathBuf>,
+    /// What the run amounted to, derived from the events actually recorded.
+    pub summary: result::RunSummary,
     pub durable: bool,
     pub sdk_version: String,
     pub topology: String,
@@ -101,6 +106,24 @@ pub fn preflight(
     check_storage_evidence(&OsProbe, journal, &StoragePolicy::default())
 }
 
+/// How the run treats step boundaries.
+#[derive(Default)]
+pub enum StepMode<'a> {
+    /// Run every step without pausing. The ordinary case.
+    #[default]
+    Run,
+    /// Pause before every step and wait for the operator (debug, sim only).
+    ///
+    /// The reader is where the instruction comes from and the writer where the
+    /// prompt goes; both are injected so a test can drive a step-through session
+    /// without a terminal. Nothing typed here reaches the station: the gate
+    /// accepts only "continue" or "stop" and refuses anything else.
+    StepByStep {
+        input: Box<dyn BufRead + 'a>,
+        out: Box<dyn Write + 'a>,
+    },
+}
+
 /// Everything a run needs, so the entry point stays a short list of arguments.
 pub struct RunRequest<'a> {
     pub run_id: &'a str,
@@ -114,6 +137,11 @@ pub struct RunRequest<'a> {
     pub journal: &'a Path,
     /// Buffered journaling is for sim/replay/tests only (G2).
     pub buffered: bool,
+    /// Where to write the human-readable per-step UART log; derived from the
+    /// journal path when `None` and `uart_log_default` is set.
+    pub uart_log: Option<&'a Path>,
+    /// Step-through debugging. Sim only: there is no live I/O to pause.
+    pub step_mode: StepMode<'a>,
 }
 
 /// Run the identity session and record it durably.
@@ -121,7 +149,7 @@ pub struct RunRequest<'a> {
 /// Order matters and is not negotiable: preflight → manifest → events. A run
 /// that cannot prove durable storage refuses to start (exit path is the
 /// caller's), and a run that started has already pinned what it used.
-pub fn write_run(req: &RunRequest<'_>) -> Result<RunReport> {
+pub fn write_run(req: RunRequest<'_>) -> Result<RunReport> {
     let RunRequest {
         run_id,
         mode,
@@ -133,9 +161,16 @@ pub fn write_run(req: &RunRequest<'_>) -> Result<RunReport> {
         expected_sn,
         journal: journal_path,
         buffered,
+        uart_log,
+        step_mode,
     } = req;
-    // Digest the file as shipped, before it is compiled into IR (G1).
+
+    // The recipe is compiled once, here, and the digest is taken from the file as
+    // shipped. Reading it twice — once to lint, once to run — is how a run could
+    // end up executing something other than what was checked.
+    let flow = session::load_recipe(recipe)?;
     let recipe_bundle = bundle_ref(recipe)?;
+
     let evidence = match preflight(journal_path) {
         Ok(e) => e,
         Err(e) => {
@@ -146,13 +181,16 @@ pub fn write_run(req: &RunRequest<'_>) -> Result<RunReport> {
         }
     };
 
-    let (events, state) = session::run_identity_session(*scenario, *expected_sn)?;
-    let sdk_version = events
-        .first()
-        .and_then(|e| e.sdk_version.clone())
-        .unwrap_or_else(|| "unknown".to_string());
+    let mut uart = match uart_log {
+        Some(p) => Some(uart_log::UartLog::create(p)?),
+        None => None,
+    };
 
-    let journal = if *buffered {
+    // G1: negotiate before anything is written that names an SDK version.
+    let negotiated = session::negotiate_sdk()?;
+    let sdk_version = negotiated.to_string();
+
+    let journal = if buffered {
         Journal::open_buffered(journal_path)?
     } else {
         Journal::open_durable(journal_path)?
@@ -165,8 +203,8 @@ pub fn write_run(req: &RunRequest<'_>) -> Result<RunReport> {
         mode: mode.to_string(),
         adapter: adapter.to_string(),
         recipe: recipe_bundle,
-        handler_profile: bundle_ref_opt(*handler)?,
-        ui_profile: bundle_ref_opt(*ui)?,
+        handler_profile: bundle_ref_opt(handler)?,
+        ui_profile: bundle_ref_opt(ui)?,
         journal: journal.path().to_path_buf(),
         // R0 station inventory is unsigned: never claim more than `unverified`.
         topology: "unverified".to_string(),
@@ -181,53 +219,84 @@ pub fn write_run(req: &RunRequest<'_>) -> Result<RunReport> {
     let mut ev = EventBuilder::new(run_id.to_string(), "A1");
     ev.with_sdk_version(sdk_version.clone());
 
-    // Journal-before-effect: the run is recorded as *started* before anything it
-    // causes happens. Without this record a run that died before its first
-    // station event would leave no evidence that it ever began — which is the
-    // one fact an audit needs durable first. Charged like any other event.
-    //
-    // The fixture serial is deliberately absent: this event precedes the identity
-    // read, and a DUT id must not appear in a record that exists before it is
-    // known (the UI masks it for the same reason).
-    append_charged(
-        &journal,
-        &mut ev,
-        &mut spool,
+    let requires_calibration = flow.steps.iter().any(|s| {
+        matches!(s, bpic_flow::IrStep::Validate { rule_ref, .. } if *rule_ref == "calibration.required")
+    });
+    let mut recorded = Vec::new();
+    let mut rec = RunRecording {
+        journal: &journal,
+        uart: uart.as_mut(),
+        ev: &mut ev,
+        spool: &mut spool,
         run_id,
+        recorded: &mut recorded,
+    };
+    record(
+        &mut rec,
         EventKind::RunStarted,
         serde_json::json!({
             "mode": mode,
             "adapter": adapter,
             "scenario": format!("{scenario:?}"),
             "expected_sn_bound": expected_sn.is_some(),
+            "recipe": flow.id,
+            "calibration_required": requires_calibration,
         }),
     )?;
 
+    // The recipe runs *after* its own start is on disk. A run that is refused,
+    // stopped at a debug gate, or dies half way through leaves a journal that
+    // says so, rather than no evidence at all.
+    let run = match step_mode {
+        StepMode::Run => session::run_recipe(&flow, scenario, expected_sn, None),
+        StepMode::StepByStep { input, out } => {
+            let mut gate = step::StepThroughGate::new(input, out);
+            session::run_recipe(&flow, scenario, expected_sn, Some(&mut gate))
+        }
+    };
+    let (events, state) = match run {
+        Ok(pair) => pair,
+        Err(e) => {
+            record(
+                &mut rec,
+                EventKind::ErrorRaised,
+                serde_json::json!({"error": e.to_string(), "stage": "flow"}),
+            )?;
+            if let Some(u) = uart {
+                u.finish()?;
+            }
+            spool.ack(run_id);
+            return Err(e);
+        }
+    };
+
     for e in &events {
-        append_charged(
-            &journal,
-            &mut ev,
-            &mut spool,
-            run_id,
-            e.kind,
-            e.payload.clone(),
-        )?;
+        record(&mut rec, e.kind, e.payload.clone())?;
     }
-    append_charged(
-        &journal,
-        &mut ev,
-        &mut spool,
-        run_id,
+    record(
+        &mut rec,
         EventKind::RunFinished,
         serde_json::json!({"final_state": format!("{state:?}"), "adapter": adapter}),
     )?;
 
+    let uart_path = match uart {
+        Some(u) => {
+            let path = u.path().to_path_buf();
+            u.finish()?;
+            Some(path)
+        }
+        None => None,
+    };
+
     // The run is closed and its result durable: release its trace hold.
     spool.ack(run_id);
     let (trace_used, trace_quota) = spool.usage();
+    let summary = result::summarise(&recorded);
     Ok(RunReport {
         journal: journal.path().to_path_buf(),
         manifest: manifest_path,
+        uart_log: uart_path,
+        summary,
         durable: journal.is_durable(),
         sdk_version,
         topology: manifest.topology,
@@ -235,6 +304,47 @@ pub fn write_run(req: &RunRequest<'_>) -> Result<RunReport> {
         trace_quota,
         state,
     })
+}
+
+/// Journal one event, mirror it into the UART log, and note the event back.
+///
+/// The mirror happens *after* the append: the log is a view, and a view that
+/// claims a step the journal does not contain is worse than no log.
+fn record(run: &mut RunRecording<'_>, kind: EventKind, payload: serde_json::Value) -> Result<()> {
+    let RunRecording {
+        journal,
+        uart,
+        ev,
+        spool,
+        run_id,
+        recorded,
+    } = run;
+    let (event, notice) = append_charged_with_notice(journal, ev, spool, run_id, kind, payload)?;
+    // The journal is written first; the log mirrors what is already on disk.
+    if let Some(u) = uart {
+        u.write_line(&uart_log::render_event(&event))?;
+        // An eviction is recorded in the journal too; mirroring it keeps the log
+        // and the journal agreeing about which bytes were lost.
+        if let Some(n) = &notice {
+            u.write_line(&uart_log::render_event(n))?;
+        }
+    }
+    recorded.push(event);
+    if let Some(n) = notice {
+        recorded.push(n);
+    }
+    Ok(())
+}
+
+/// Everything a run journals through, bundled so the journal, its UART mirror,
+/// the trace budget and the recorded copy cannot drift apart at a call site.
+struct RunRecording<'a> {
+    journal: &'a Journal,
+    uart: Option<&'a mut uart_log::UartLog>,
+    ev: &'a mut EventBuilder,
+    spool: &'a mut TraceSpool,
+    run_id: &'a str,
+    recorded: &'a mut Vec<RunEvent>,
 }
 
 /// Charge an event against the run's trace budget, journaling the disposition
@@ -249,7 +359,20 @@ pub fn append_charged(
     run_id: &str,
     kind: EventKind,
     payload: serde_json::Value,
-) -> Result<()> {
+) -> Result<RunEvent> {
+    Ok(append_charged_with_notice(journal, ev, spool, run_id, kind, payload)?.0)
+}
+
+/// As [`append_charged`], but also hands back the eviction notice that was
+/// journaled, so a caller mirroring the journal elsewhere can mirror it too.
+pub fn append_charged_with_notice(
+    journal: &Journal,
+    ev: &mut EventBuilder,
+    spool: &mut TraceSpool,
+    run_id: &str,
+    kind: EventKind,
+    payload: serde_json::Value,
+) -> Result<(RunEvent, Option<RunEvent>)> {
     let event = ev.event(0, kind, payload);
     let bytes = serde_json::to_string(&event)?.len() as u64;
     let disposition = match spool.append(run_id, bytes) {
@@ -274,10 +397,10 @@ pub fn append_charged(
         }
     };
     journal.append(&event)?;
-    if let Some(d) = disposition {
-        journal.append(&d)?;
+    if let Some(d) = &disposition {
+        journal.append(d)?;
     }
-    Ok(())
+    Ok((event, disposition))
 }
 
 /// Best-effort durable record of a preflight refusal (G2). The journal is only

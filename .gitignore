@@ -2,11 +2,19 @@
 /target/
 **/*.rs.bk
 
+# Release packages produced by `build-release.sh`. They are reproducible from
+# the tag + lockfile, so they are artifacts to publish, not content to commit.
+/dist/
+
 # Local run artifacts. The CLI's default journal path is relative, so a plain
 # `bpic run` inside this directory drops a journal and its manifest here; they
 # are outputs of a run, never inputs to the repo.
 bpic-journal.jsonl
 *.jsonl.manifest.json
+# The per-step UART log a run writes next to its journal.
+bpic-journal.jsonl.uart.log
+*.jsonl.uart.log
+*.uart.log
 
 # Editor / OS noise
 .DS_Store

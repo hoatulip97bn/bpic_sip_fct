@@ -29,6 +29,27 @@ pub enum EventKind {
     TraceEvicted,
     /// G2: a storage check refused new work (below threshold or unknown).
     StorageRefused,
+    /// A step is about to run. Vendor flows both have this boundary (Trantest
+    /// `stepLabel`, CYG `TESTNAME`); without it a journal records frames but no
+    /// steps, so per-step logging, results, debugging and skipping have nothing
+    /// to attach to.
+    StepBegin,
+    /// The step finished; payload carries the outcome (`pass`/`fail`/`refused`).
+    StepEnd,
+    /// The step was deliberately not run, with the reason. A skipped step is a
+    /// recorded fact, never a silent omission (vendor `bSkip`/`SKIP` column).
+    StepSkipped,
+}
+
+/// Which step an event belongs to.
+///
+/// Every event of a run names its step, so a journal can be grouped by step
+/// without inferring grouping from ordering. `index` is the 0-based position in
+/// the compiled recipe; `name` is the step's authoring name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRef {
+    pub name: String,
+    pub index: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +74,11 @@ pub struct RunEvent {
     pub payload: serde_json::Value,
 }
 
+/// Key the step identity is stamped under in a payload.
+pub const STEP_KEY: &str = "step";
+/// Key the step position is stamped under in a payload.
+pub const STEP_INDEX_KEY: &str = "step_index";
+
 impl RunEvent {
     /// Idempotency key (plan review G7): run + attempt + site + kind + payload digest.
     ///
@@ -71,8 +97,16 @@ impl RunEvent {
         ))
     }
 
+    /// Wire name of this event's kind. See [`EventKind::kind_tag`].
     pub fn kind_tag(&self) -> &'static str {
-        match self.kind {
+        self.kind.kind_tag()
+    }
+}
+
+impl EventKind {
+    /// The wire name of this kind — the string that appears in a journal.
+    pub fn kind_tag(self) -> &'static str {
+        match self {
             EventKind::RunStarted => "run_started",
             EventKind::StationState => "station_state",
             EventKind::CommandTx => "command_tx",
@@ -84,7 +118,52 @@ impl RunEvent {
             EventKind::SafeDown => "safe_down",
             EventKind::TraceEvicted => "trace_evicted",
             EventKind::StorageRefused => "storage_refused",
+            EventKind::StepBegin => "step_begin",
+            EventKind::StepEnd => "step_end",
+            EventKind::StepSkipped => "step_skipped",
         }
+    }
+
+    /// Every kind this engine can emit, in schema order.
+    ///
+    /// The published schema and this list are two copies of one fact, so the
+    /// tests compare them rather than trusting either.
+    pub const ALL: &[EventKind] = &[
+        EventKind::RunStarted,
+        EventKind::StationState,
+        EventKind::CommandTx,
+        EventKind::CommandRx,
+        EventKind::Measurement,
+        EventKind::Verdict,
+        EventKind::RunFinished,
+        EventKind::ErrorRaised,
+        EventKind::SafeDown,
+        EventKind::TraceEvicted,
+        EventKind::StorageRefused,
+        EventKind::StepBegin,
+        EventKind::StepEnd,
+        EventKind::StepSkipped,
+    ];
+
+    pub fn all_tags() -> Vec<&'static str> {
+        Self::ALL.iter().map(|k| k.kind_tag()).collect()
+    }
+}
+
+impl StepRef {
+    /// Stamp a step identity onto a payload.
+    ///
+    /// Never overwrites a value the caller already set: an explicit `step` in a
+    /// payload is evidence of what the author meant, and this is only here so an
+    /// omission cannot masquerade as a deliberate name.
+    pub fn stamp(&self, payload: &mut serde_json::Value) {
+        let Some(obj) = payload.as_object_mut() else {
+            return;
+        };
+        obj.entry(STEP_KEY.to_string())
+            .or_insert_with(|| serde_json::Value::String(self.name.clone()));
+        obj.entry(STEP_INDEX_KEY.to_string())
+            .or_insert_with(|| serde_json::json!(self.index));
     }
 }
 
@@ -97,6 +176,7 @@ pub struct EventBuilder {
     pub run_id: String,
     pub attempt_id: String,
     pub sdk_version: Option<String>,
+    step: Option<StepRef>,
     seq: u64,
     clock: ClockObserver,
 }
@@ -120,9 +200,27 @@ impl EventBuilder {
             run_id: run_id.into(),
             attempt_id: attempt_id.into(),
             sdk_version: None,
+            step: None,
             seq: 0,
             clock,
         }
+    }
+
+    /// Declare which step subsequent events belong to.
+    ///
+    /// The step is stamped into every payload from this point on, so a step's
+    /// events can be collected as a group instead of being reconstructed from
+    /// ordering — which is what makes a per-step log, a per-step result, and a
+    /// per-step debug pause all the same piece of data.
+    pub fn with_step(&mut self, step: StepRef) -> &mut Self {
+        self.step = Some(step);
+        self
+    }
+
+    /// Leave the step context (for events about the run, not a step).
+    pub fn clear_step(&mut self) -> &mut Self {
+        self.step = None;
+        self
     }
 
     /// Record the negotiated SDK version (G1) on subsequent events.
@@ -146,6 +244,10 @@ impl EventBuilder {
     ) -> RunEvent {
         let jump = self.clock.observe(ts);
         self.seq += 1;
+        let mut payload = payload;
+        if let Some(step) = &self.step {
+            step.stamp(&mut payload);
+        }
         RunEvent {
             schema_version: SCHEMA_VERSION,
             sdk_version: self.sdk_version.clone(),
@@ -216,6 +318,37 @@ mod tests {
         assert!(jumped.clock_jump);
         // Ordering still uses the monotonic clock, which stayed forward.
         assert!(jumped.ts_mono_ms > first.ts_mono_ms);
+    }
+
+    #[test]
+    fn step_identity_is_stamped_on_every_event_of_the_step() {
+        let mut b = EventBuilder::new("R1", "A1");
+        let step = StepRef {
+            name: "fixture_sn".to_string(),
+            index: 0,
+        };
+        b.with_step(step.clone());
+        let e = b.event(0, EventKind::CommandTx, serde_json::json!({"cmd": "X"}));
+        assert_eq!(e.payload["step"], "fixture_sn");
+        assert_eq!(e.payload["step_index"], 0);
+
+        // Events outside a step carry no step identity, rather than a stale one.
+        b.clear_step();
+        let outside = b.event(0, EventKind::RunFinished, serde_json::json!({}));
+        assert!(outside.payload.get(STEP_KEY).is_none());
+    }
+
+    #[test]
+    fn a_payload_speaking_for_itself_keeps_its_own_step_name() {
+        let mut payload = serde_json::json!({"step": "vendor_label"});
+        StepRef {
+            name: "internal_name".to_string(),
+            index: 7,
+        }
+        .stamp(&mut payload);
+        // The index is filled in, the author's name is not overwritten.
+        assert_eq!(payload["step"], "vendor_label");
+        assert_eq!(payload["step_index"], 7);
     }
 
     #[test]

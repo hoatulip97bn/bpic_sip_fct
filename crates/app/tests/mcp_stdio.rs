@@ -90,7 +90,13 @@ fn a_client_can_handshake_list_tools_and_call_one() {
         .contains("no transmit"));
 
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 13, "12 read-only + run_sim");
+    let writers: Vec<&str> = tools
+        .iter()
+        .filter(|t| t["annotations"]["readOnlyHint"] == serde_json::json!(false))
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(writers, vec!["run_sim"], "only one tool may write");
     for t in tools {
         assert!(
             t["description"].as_str().is_some_and(|d| d.len() > 20),

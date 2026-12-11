@@ -17,6 +17,10 @@ pub enum Scenario {
     WrongFixture,
     /// Reply split mid-frame across reads.
     PartialFrame,
+    /// The fixture answers, but reports that no calibration factors are present.
+    /// A station must refuse to run production work on an uncalibrated fixture:
+    /// the refusal is the safe default, inventing factors is not.
+    Uncalibrated,
 }
 
 /// In-memory UART script: request bytes → canned response bytes.
@@ -39,6 +43,10 @@ impl SimPort {
                 b"CHIP_ID\r\n".to_vec(),
                 b"ok\r\nPART:339M00624\r\nLOT:L01\r\n_done".to_vec(),
             ),
+            (
+                b"CAL_STATUS\r\n".to_vec(),
+                b"ok\r\nCAL:20260820\r\nCALSN:SIM-FIX-0001\r\n_done".to_vec(),
+            ),
         ];
         Self {
             script,
@@ -51,6 +59,11 @@ impl SimPort {
     fn response_for(&self, req: &[u8]) -> Vec<u8> {
         for (k, v) in &self.script {
             if k.as_slice() == req {
+                if self.scenario == Scenario::Uncalibrated && req.starts_with(b"CAL") {
+                    // Answers perfectly well; there are simply no factors. The
+                    // fixture is not broken, it is uncalibrated.
+                    return b"ok\r\nCAL:\r\n_done".to_vec();
+                }
                 return match self.scenario {
                     Scenario::Ok | Scenario::WrongFixture => v.clone(),
                     Scenario::MissingSuffix => {
@@ -62,6 +75,9 @@ impl SimPort {
                         t
                     }
                     Scenario::PartialFrame => v.clone(),
+                    // Handled above: an uncalibrated fixture answers, but the
+                    // answer carries no factor set.
+                    Scenario::Uncalibrated => v.clone(),
                 };
             }
         }
@@ -128,6 +144,21 @@ impl SimCygSession {
         }
         Ok(out)
     }
+
+    /// Read the fixture's calibration evidence, as raw text.
+    ///
+    /// Returns `Err` when the reply cannot be parsed into a dated factor set.
+    /// An uncalibrated fixture is *not* an error at the transport level — the
+    /// transport answered fine — so the "is it calibrated" judgement belongs to
+    /// the caller (the station gate), not to this method.
+    pub fn calibration_status(&mut self) -> Result<String> {
+        let resp = self.exchange(b"CAL_STATUS\r\n")?;
+        let resp = resp
+            .into_iter()
+            .next()
+            .ok_or("sim: no completion (scenario shapes frame)")?;
+        Ok(resp.body_str().to_string())
+    }
 }
 
 impl IdentitySource for SimCygSession {
@@ -185,6 +216,22 @@ mod tests {
         assert_eq!(id.serial, "SIM-FIX-0001");
         assert_eq!(id.firmware.as_deref(), Some("SIM_20260820"));
         assert_eq!(s.port.written[0], b"FIXTURE_SN\r\n");
+    }
+
+    #[test]
+    fn an_uncalibrated_fixture_answers_without_factors() {
+        let mut s = SimCygSession::new(Scenario::Uncalibrated);
+        let text = s.calibration_status().unwrap();
+        assert!(text.contains("CAL:"), "{text}");
+        assert!(!text.contains("CAL:2"), "{text}");
+    }
+
+    #[test]
+    fn sim_reports_calibration_evidence_when_present() {
+        let mut s = SimCygSession::new(Scenario::Ok);
+        let text = s.calibration_status().unwrap();
+        assert!(text.contains("CAL:20260820"), "{text}");
+        assert_eq!(s.port.written[0], b"CAL_STATUS\r\n");
     }
 
     #[test]

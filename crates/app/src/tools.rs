@@ -127,56 +127,53 @@ pub fn lint(recipe: &Path) -> bpic_domain::Result<Report> {
 /// Writes files; that is the one tool here that does. It still refuses before
 /// creating anything when durable storage cannot be proven (G2/X1), and refuses
 /// a recipe it cannot compile or lint before that.
-pub fn run(req: &durable::RunRequest<'_>) -> bpic_domain::Result<Report> {
+pub fn run(req: durable::RunRequest<'_>) -> bpic_domain::Result<Report> {
     if req.mode != "sim" {
         return Err("only mode 'sim' exists in R1; no live modes are wired".into());
     }
-    // Lint before anything is created: a recipe that uses a capability this
-    // build does not have must not get as far as a journal.
-    let src = std::fs::read_to_string(req.recipe)?;
-    let recipes = bpic_flow::compile_yaml(&src)?;
-    let recipe = recipes
-        .into_iter()
-        .find(|r| r.id == "fixture.identity")
-        .ok_or("recipe file must define 'fixture.identity'")?;
-    if let Some(d) = bpic_flow::lint(&recipe, crate::R1_CAPABILITIES)
-        .into_iter()
-        .next()
-    {
-        return Err(d.into());
-    }
-
+    let uart_log = req.uart_log.map(|p| p.to_path_buf());
+    let run_id = req.run_id.to_string();
     let report = durable::write_run(req)?;
-    Ok(Report::new(
-        vec![
-            format!(
-                "run {} complete: journal at {}",
-                req.run_id,
-                report.journal.display()
-            ),
-            format!(
-                "manifest: {} (sdk {}, topology {})",
-                report.manifest.display(),
-                report.sdk_version,
-                report.topology
-            ),
-            format!(
-                "journal durable: {} (fsync {})",
-                report.durable,
-                if report.durable {
-                    "on"
-                } else {
-                    "OFF - replay/debug only"
-                }
-            ),
-            format!(
-                "trace spool: {}/{} bytes accounted",
-                report.trace_used, report.trace_quota
-            ),
-            format!("final state: {:?}", report.state),
-        ],
-        Outcome::Ok,
-    ))
+    let mut lines = vec![
+        format!(
+            "run {} complete: journal at {}",
+            run_id,
+            report.journal.display()
+        ),
+        format!(
+            "manifest: {} (sdk {}, topology {})",
+            report.manifest.display(),
+            report.sdk_version,
+            report.topology
+        ),
+        format!(
+            "journal durable: {} (fsync {})",
+            report.durable,
+            if report.durable {
+                "on"
+            } else {
+                "OFF - replay/debug only"
+            }
+        ),
+        format!(
+            "trace spool: {}/{} bytes accounted",
+            report.trace_used, report.trace_quota
+        ),
+    ];
+    // The result block is appended, not woven in: what the run amounted to is a
+    // separate fact from where the evidence was written.
+    lines.extend(report.summary.render());
+    if let Some(u) = uart_log.or(report.uart_log) {
+        lines.push(format!("uart log      : {}", u.display()));
+    }
+    let outcome = if report.summary.is_pass() {
+        Outcome::Ok
+    } else {
+        // A run whose steps did not all pass exits non-zero. Diagnostics is the
+        // right code: the run happened, it just did not succeed.
+        Outcome::Diagnostics
+    };
+    Ok(Report::new(lines, outcome))
 }
 
 /// Replay a journal with the production parser (plan §4). Read-only.
@@ -194,6 +191,54 @@ pub fn replay(journal: &Path) -> bpic_domain::Result<Report> {
     }
     lines.push(format!("-- {} events", events.len()));
     Ok(Report::new(lines, Outcome::Ok))
+}
+
+/// The per-step UART log for a journal, regenerated from the events. Read-only.
+///
+/// Read-only because it *reads the journal*, not because it is inert: writing the
+/// file is a separate, explicit act (`bpic uart-log --out`).
+pub fn uart_log(journal: &Path) -> bpic_domain::Result<Report> {
+    let events = replay_events(journal)?;
+    let text = crate::uart_log::render(&events);
+    let mut lines = text.lines().map(str::to_string).collect::<Vec<_>>();
+    let outcome = Outcome::Ok;
+    #[allow(clippy::needless_range_loop)]
+    if lines.is_empty() {
+        lines.push("no events in journal".to_string());
+    }
+    Ok(Report::new(lines, outcome))
+}
+
+/// Write the UART log for a journal to `out`.
+pub fn uart_log_to(journal: &Path, out: &Path) -> bpic_domain::Result<Report> {
+    let events = replay_events(journal)?;
+    std::fs::write(out, crate::uart_log::render(&events))?;
+    Ok(Report::new(
+        vec![format!(
+            "uart log: {} events -> {}",
+            events.len(),
+            out.display()
+        )],
+        Outcome::Ok,
+    ))
+}
+
+/// What the run amounted to. Read-only: derived from the events on disk.
+pub fn result(journal: &Path) -> bpic_domain::Result<Report> {
+    let events = dedupe(replay_events(journal)?)?;
+    let summary = crate::result::summarise(&events);
+    let mut lines = summary.render();
+    let mut outcome = if summary.is_pass() {
+        Outcome::Ok
+    } else {
+        Outcome::Diagnostics
+    };
+    if summary.run_ids.is_empty() {
+        lines.push("(no run recorded in this journal)".to_string());
+        lines.push("-- an empty journal is not a passing run".to_string());
+        outcome = Outcome::Diagnostics;
+    }
+    Ok(Report::new(lines, outcome))
 }
 
 /// First divergence between two journals (plan §4, event-level). Read-only.
@@ -390,10 +435,19 @@ mod tests {
     #[test]
     fn the_published_event_schema_is_the_one_the_tests_validate_against() {
         let v: serde_json::Value = serde_json::from_str(EVENT_SCHEMA).unwrap();
-        assert_eq!(
-            v["properties"]["kind"]["enum"].as_array().unwrap().len(),
-            11
-        );
+        // Both directions: a kind the schema publishes that the engine cannot
+        // emit, and one it emits that no consumer would recognise.
+        let published: Vec<String> = v["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap().to_string())
+            .collect();
+        let emitted = bpic_domain::event::EventKind::all_tags();
+        assert_eq!(published.len(), emitted.len(), "{published:?}");
+        for tag in &emitted {
+            assert!(published.iter().any(|k| k == tag), "unpublished kind {tag}");
+        }
         assert_eq!(v["properties"]["schema_version"]["const"], 1);
     }
 

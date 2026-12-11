@@ -45,9 +45,19 @@ pub enum RawStep {
         operation: String,
         #[serde(default)]
         source: Option<String>,
+        /// Authoring-time disable. The step stays in the flow and stays in the
+        /// journal as `step_skipped` with its reason: a disabled step is a
+        /// recorded decision, never a silently missing step.
+        #[serde(default)]
+        skip: bool,
     },
     /// validate: <var>, rule_ref: <profile key>
-    Validate { validate: String, rule_ref: String },
+    Validate {
+        validate: String,
+        rule_ref: String,
+        #[serde(default)]
+        skip: bool,
+    },
 }
 
 /// Compiled IR — immutable, fully resolved, lint-verified.
@@ -64,8 +74,32 @@ pub struct IrRecipe {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IrStep {
-    Capture { var: String, capability: String },
-    Validate { var: String, rule_ref: String },
+    Capture {
+        var: String,
+        capability: String,
+        skip: bool,
+    },
+    Validate {
+        var: String,
+        rule_ref: String,
+        skip: bool,
+    },
+}
+
+impl IrStep {
+    /// The authoring name of this step — what a journal, a log, a result and a
+    /// debug prompt all call "the step".
+    pub fn name(&self) -> &str {
+        match self {
+            IrStep::Capture { var, .. } | IrStep::Validate { var, .. } => var,
+        }
+    }
+
+    pub fn skipped(&self) -> bool {
+        match self {
+            IrStep::Capture { skip, .. } | IrStep::Validate { skip, .. } => *skip,
+        }
+    }
 }
 
 impl IrRecipe {
@@ -90,6 +124,7 @@ impl IrRecipe {
                     capture,
                     operation,
                     source,
+                    skip,
                 } => {
                     if let Some(src) = source.as_deref() {
                         if src != "fixture" && src != "dut" {
@@ -102,11 +137,17 @@ impl IrRecipe {
                     Ok(IrStep::Capture {
                         var: capture,
                         capability: operation,
+                        skip,
                     })
                 }
-                RawStep::Validate { validate, rule_ref } => Ok(IrStep::Validate {
+                RawStep::Validate {
+                    validate,
+                    rule_ref,
+                    skip,
+                } => Ok(IrStep::Validate {
                     var: validate,
                     rule_ref,
+                    skip,
                 }),
             })
             .collect::<Result<Vec<_>, FlowError>>()?;
@@ -185,6 +226,21 @@ recipes:
     fn rejects_unknown_source() {
         let bad = IDENTITY_YAML.replace("source: fixture", "source: cloud");
         assert!(compile_yaml(&bad).is_err());
+    }
+
+    #[test]
+    fn a_step_can_be_disabled_without_being_removed() {
+        let yaml = IDENTITY_YAML.replace(
+            "        capture: fixture_sn",
+            "        capture: fixture_sn\n        skip: true",
+        );
+        let rs = compile_yaml(&yaml).unwrap();
+        // The step is still there — the flow does not silently lose it.
+        assert_eq!(rs[0].steps.len(), 2);
+        assert!(rs[0].steps[0].skipped());
+        assert!(!rs[0].steps[1].skipped());
+        // Disabling does not launder an unknown capability.
+        assert!(!lint(&rs[0], &["other.cap"]).is_empty());
     }
 
     #[test]

@@ -1,0 +1,31 @@
+# Identity flow that *requires* calibration evidence before it will accept a
+# fixture. Illustrative authoring contract (plan §3), not a production flow.
+#
+# The point of this recipe is the second and third step: the station reads the
+# fixture's calibration evidence and then applies `calibration.required`, so a
+# fixture that answers perfectly but carries no factor set stops the run with
+# the fixture's own words on record. That is the behaviour the audited vendor
+# calibration modules have (`eepromcheckfactor` -> "--FAIL--NO factor"), and the
+# reason a run's summary can say *why* it stopped.
+recipes:
+  - id: fixture.identity
+    requires: [fixture.identity.read, calibration.status.read]
+    precondition: deenergized_verified
+    steps:
+      - op: capture
+        capture: fixture_sn
+        operation: fixture.identity.read
+        source: fixture
+      - op: validate
+        validate: fixture_sn
+        rule_ref: station_profile.expected_fixture
+      - op: capture
+        capture: cal_evidence
+        operation: calibration.status.read
+        source: fixture
+      - op: validate
+        validate: cal_evidence
+        rule_ref: calibration.required
+    on_error: hold_station
+    evidence: [site, profile_hash, firmware, raw_response, parsed_identity,
+               calibration_status, calibration_date]

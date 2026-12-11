@@ -15,19 +15,29 @@ fn kinds(events: &[bpic_domain::event::RunEvent]) -> Vec<&'static str> {
 fn golden_ok_path_event_sequence() {
     let (events, state) =
         bpic::session::run_identity_session(Scenario::Ok, Some("SIM-FIX-0001")).unwrap();
+    // Every recipe step is bracketed, and the bracket carries the step's own
+    // name and position: an event stream with no step identity cannot say which
+    // step a measurement belonged to.
     assert_eq!(
         kinds(&events),
         vec![
             "station_state",
+            "step_begin",
             "command_tx",
             "command_rx",
             "measurement",
-            "verdict"
+            "step_end",
+            "step_begin",
+            "verdict",
+            "step_end"
         ]
     );
     assert_eq!(state, bpic_runtime::State::Preflight);
-    let verdict = &events[4].payload;
+    let verdict = &events[7].payload;
     assert_eq!(verdict["verdict"], "pass");
+    assert_eq!(events[1].payload["step"], "fixture_sn");
+    assert_eq!(events[1].payload["step_index"], 0);
+    assert_eq!(events[6].payload["step_index"], 1);
 }
 
 #[test]
@@ -38,34 +48,61 @@ fn golden_wrong_fixture_goes_to_hold_then_safe_down() {
         kinds(&events),
         vec![
             "station_state",
+            "step_begin",
             "command_tx",
             "command_rx",
             "measurement",
+            "step_end",
+            "step_begin",
             "verdict",
+            "step_end",
             "station_state",
             "safe_down"
         ]
     );
     assert_eq!(state, bpic_runtime::State::ResultDurable);
-    assert_eq!(events[4].payload["verdict"], "fail");
+    assert_eq!(events[7].payload["verdict"], "fail");
+    assert_eq!(
+        events[8].payload["outcome"], "fail",
+        "the step boundary records that it did not pass"
+    );
     // The hold is recorded with its reason, not just a bare state change.
-    assert_eq!(events[5].payload["reason"], "fixture identity mismatch");
+    let hold = events[9].payload["reason"].as_str().unwrap();
+    assert!(
+        hold.contains("SIM-WRONG-9999"),
+        "the hold quotes the evidence: {hold}"
+    );
+    assert!(hold.contains("step 1"), "the hold names the step: {hold}");
 }
 
 #[test]
 fn golden_missing_suffix_raises_error_and_holds() {
     let (events, state) =
         bpic::session::run_identity_session(Scenario::MissingSuffix, None).unwrap();
+    // A failing identity read is still bracketed by its step: the run stopped
+    // *inside* a step, and that is exactly what an operator needs to know.
     assert_eq!(
         kinds(&events),
         vec![
             "station_state",
+            "step_begin",
+            "command_tx",
             "error_raised",
+            "step_end",
             "station_state",
             "safe_down"
         ]
     );
-    assert_eq!(events[2].payload["reason"], "identity read failed");
+    assert!(
+        events[3].payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("no completion"),
+        "{:?}",
+        events[3]
+    );
+    // "refused", not "fail": nothing was measured, so no number may be reported.
+    assert_eq!(events[4].payload["outcome"], "refused");
     assert_eq!(state, bpic_runtime::State::ResultDurable);
 }
 
@@ -91,16 +128,19 @@ fn golden_events_serialize_to_valid_envelopes() {
             );
         }
         assert_eq!(v["schema_version"], 1);
-        assert!(matches!(
-            e.kind,
-            EventKind::StationState
-                | EventKind::CommandTx
-                | EventKind::CommandRx
-                | EventKind::Measurement
-                | EventKind::Verdict
-                | EventKind::ErrorRaised
-                | EventKind::SafeDown
-        ));
+        // Checked against the schema's own enum rather than a hand-kept list:
+        // a new kind cannot appear in a journal without the schema knowing it.
+        let tags = schema["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            tags.contains(&e.kind_tag().to_string()),
+            "kind {} is not in the published schema",
+            e.kind_tag()
+        );
     }
 }
 
@@ -174,7 +214,8 @@ fn durable_run_writes_manifest_preflight_and_trace_accounting() {
     let dir = std::env::temp_dir().join(format!("bpic-durable-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let journal = dir.join("run.jsonl");
-    let report = bpic::durable::write_run(&bpic::durable::RunRequest {
+    let uart_log = dir.join("run.jsonl.uart.log");
+    let report = bpic::durable::write_run(bpic::durable::RunRequest {
         run_id: "R-DUR",
         mode: "sim",
         adapter: "cyg",
@@ -186,6 +227,8 @@ fn durable_run_writes_manifest_preflight_and_trace_accounting() {
         expected_sn: None,
         journal: &journal,
         buffered: false,
+        uart_log: Some(&uart_log),
+        step_mode: bpic::durable::StepMode::Run,
     })
     .unwrap();
     assert!(report.durable);
@@ -202,6 +245,10 @@ fn durable_run_writes_manifest_preflight_and_trace_accounting() {
     assert!(!manifest.recipe.sha256.is_empty());
     assert_eq!(manifest.storage.probe, "statvfs");
     assert!(report.trace_used > 0, "trace bytes must be accounted");
+    assert!(report.summary.is_pass(), "{:?}", report.summary.render());
+    let log = std::fs::read_to_string(&uart_log).unwrap();
+    assert!(log.contains("step 0:"), "the log must name the step: {log}");
+    assert!(log.contains("TX "), "the log must carry the command: {log}");
     let events = bpic_station_io::dedupe(
         bpic_station_io::Journal::open_buffered(&report.journal)
             .unwrap()
@@ -221,7 +268,7 @@ fn run_started_is_journaled_before_any_effect_it_causes() {
     let dir = std::env::temp_dir().join(format!("bpic-run-started-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let journal = dir.join("run.jsonl");
-    bpic::durable::write_run(&bpic::durable::RunRequest {
+    bpic::durable::write_run(bpic::durable::RunRequest {
         run_id: "R-START",
         mode: "sim",
         adapter: "cyg",
@@ -233,6 +280,8 @@ fn run_started_is_journaled_before_any_effect_it_causes() {
         expected_sn: Some("SIM-FIX-0001"),
         journal: &journal,
         buffered: true,
+        uart_log: None,
+        step_mode: bpic::durable::StepMode::Run,
     })
     .unwrap();
 
