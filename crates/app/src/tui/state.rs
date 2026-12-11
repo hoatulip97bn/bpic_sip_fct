@@ -179,6 +179,19 @@ pub enum Msg {
     SiteErr { site: u16, err: String },
 }
 
+/// Screen regions the last frame drew, so a mouse click can be mapped back
+/// to what it landed on. Recomputed every frame; never trusted across frames
+/// (a stale rect would select the wrong site — the click would lie).
+#[derive(Default)]
+pub struct HitRegions {
+    /// y of the pane-tab strip
+    pub tabs_y: u16,
+    /// (x_start, x_end, view) per tab
+    pub tabs: Vec<(u16, u16, View)>,
+    /// (row_y, site_index) per dashboard table row
+    pub site_rows: Vec<(u16, usize)>,
+}
+
 /// Everything the console holds.
 pub struct App {
     pub view: View,
@@ -202,6 +215,8 @@ pub struct App {
     /// True once the finished run's journal has been persisted — writing it
     /// twice would duplicate every line.
     pub journal_written: bool,
+    /// What the last frame drew where — mouse hit-testing.
+    pub hit: HitRegions,
     pub recipe: Option<IrRecipe>,
     pub lint_warnings: Vec<String>,
     /// The worker channel kept alive for the console's whole life: dropping
@@ -239,6 +254,7 @@ impl App {
             status: String::from("press r to run the recipe on all sites (sim)"),
             journal_path: None,
             journal_written: false,
+            hit: HitRegions::default(),
             recipe: None,
             lint_warnings: Vec::new(),
             tx,

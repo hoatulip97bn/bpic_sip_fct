@@ -14,11 +14,14 @@
 mod draw;
 mod state;
 
-use std::io::{Stdout, Write};
+use std::io::Write;
 use std::time::Duration;
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -285,22 +288,166 @@ fn load_journal(app: &mut App, path: &std::path::Path) -> Result<()> {
 
 // ---------------------------------------------------------------- event loop
 
-fn setup_terminal() -> std::io::Result<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode()?;
-    let mut out = std::io::stdout();
-    execute!(out, EnterAlternateScreen)?;
-    out.flush()?;
-    Terminal::new(CrosstermBackend::new(out))
+// ---------------------------------------------------------------- terminal
+
+/// The console writes through a boxed writer, not `std::io::stdout` directly:
+/// on Windows a double-clicked exe gets a freshly allocated console whose
+/// handles std never sees, and only an explicit CONOUT$ file reaches it.
+#[cfg(windows)]
+mod win_console {
+    use std::io::Write;
+
+    // Dependency-free Win32 FFI, the same philosophy as `bpic-gui`.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> isize;
+        fn AllocConsole() -> i32;
+        fn SetStdHandle(nStdHandle: i32, hConsoleHandle: isize) -> i32;
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const std::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: isize,
+        ) -> isize;
+        fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hWnd: isize, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
+    }
+
+    const STD_INPUT_HANDLE: i32 = -10;
+    const STD_OUTPUT_HANDLE: i32 = -11;
+    const STD_ERROR_HANDLE: i32 = -12;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const OPEN_EXISTING: u32 = 3;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn open_con(name: &str) -> Option<std::fs::File> {
+        use std::os::windows::io::FromRawHandle;
+        let path = wide(name);
+        let h = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if h == -1 || h == 0 {
+            return None;
+        }
+        // -1/-2 are INVALID_HANDLE_VALUE/-1 sentinel values, not handles.
+        if h <= 0 || (h == isize::MAX) {
+            return None;
+        }
+        Some(unsafe { std::fs::File::from_raw_handle(h as _) })
+    }
+
+    /// If the process has no console (double-clicked exe), allocate one and
+    /// point the standard handles at it so crossterm's input source finds a
+    /// keyboard. Returns the CONOUT$ file the console should draw to.
+    pub fn attach() -> Option<Box<dyn Write>> {
+        let had = unsafe { GetConsoleWindow() != 0 };
+        if !had && unsafe { AllocConsole() } == 0 {
+            return None;
+        }
+        if !had {
+            unsafe {
+                SetConsoleOutputCP(65001); // UTF-8: the UI draws box characters
+            }
+            if let Some(f) = open_con("CONIN$") {
+                let h = std::os::windows::io::AsRawHandle::as_raw_handle(&f);
+                unsafe {
+                    SetStdHandle(STD_INPUT_HANDLE, h as isize);
+                }
+                std::mem::forget(f); // the console owns this handle now
+            }
+            for (name, which) in [
+                ("CONOUT$", STD_OUTPUT_HANDLE),
+                ("CONOUT$", STD_ERROR_HANDLE),
+            ] {
+                if let Some(f) = open_con(name) {
+                    let h = std::os::windows::io::AsRawHandle::as_raw_handle(&f);
+                    unsafe {
+                        SetStdHandle(which, h as isize);
+                    }
+                    std::mem::forget(f);
+                }
+            }
+        }
+        open_con("CONOUT$").map(|f| Box::new(f) as Box<dyn Write>)
+    }
+
+    /// Last-resort error surface for a double-clicked exe: std streams go
+    /// nowhere, so the message lands in a log file and a message box.
+    pub fn fatal(msg: &str) {
+        let path = std::env::temp_dir().join("bpic_tui.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{msg}");
+        }
+        let text = wide(msg);
+        let caption = wide("bpic");
+        unsafe {
+            MessageBoxW(
+                0,
+                text.as_ptr(),
+                caption.as_ptr(),
+                0x10, /* MB_ICONERROR */
+            );
+        }
+    }
 }
 
-fn teardown_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> std::io::Result<()> {
+#[cfg(not(windows))]
+mod win_console {
+    pub fn attach() -> Option<Box<dyn std::io::Write>> {
+        None
+    }
+    pub fn fatal(_msg: &str) {}
+}
+
+fn setup_terminal() -> std::io::Result<Terminal<CrosstermBackend<Box<dyn Write>>>> {
+    // On Windows with no console, allocate one *before* crossterm initialises,
+    // so its input source binds to the new console's keyboard.
+    let writer = win_console::attach().unwrap_or_else(|| Box::new(std::io::stdout()));
+    enable_raw_mode()?;
+    let mut w = writer;
+    execute!(w, EnterAlternateScreen, EnableMouseCapture)?;
+    w.flush()?;
+    Terminal::new(CrosstermBackend::new(w))
+}
+
+fn teardown_terminal(
+    terminal: &mut Terminal<CrosstermBackend<Box<dyn Write>>>,
+) -> std::io::Result<()> {
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()
 }
 
 fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<Box<dyn Write>>>,
     app: &mut App,
     recipe: &IrRecipe,
 ) -> Result<()> {
@@ -312,42 +459,80 @@ fn event_loop(
         if !event::poll(Duration::from_millis(50)).map_err(io_err)? {
             continue;
         }
-        let Event::Key(key) = event::read().map_err(io_err)? else {
-            continue;
-        };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
-
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc if !app.help => break,
-            KeyCode::Char('?') | KeyCode::F(1) => app.help = !app.help,
-            KeyCode::Tab => {
-                let i = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);
-                app.view = View::ALL[(i + 1) % View::ALL.len()];
-                app.scroll = 0;
+        match event::read().map_err(io_err)? {
+            Event::Mouse(m) => {
+                use crossterm::event::MouseEventKind;
+                match m.kind {
+                    // A click only counts where the last frame actually drew
+                    // something — stale rects are cleared every frame.
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let (col, row) = (m.column, m.row);
+                        if row == app.hit.tabs_y {
+                            for (x0, x1, v) in &app.hit.tabs {
+                                if *x0 <= col && col < *x1 {
+                                    app.view = *v;
+                                    app.scroll = 0;
+                                }
+                            }
+                        }
+                        for (y, idx) in &app.hit.site_rows {
+                            if *y == row {
+                                app.selected = *idx;
+                            }
+                        }
+                    }
+                    MouseEventKind::ScrollUp => match app.view {
+                        View::Dashboard => app.selected = app.selected.saturating_sub(1),
+                        _ => app.scroll = app.scroll.saturating_sub(3),
+                    },
+                    MouseEventKind::ScrollDown => match app.view {
+                        View::Dashboard => {
+                            app.selected = (app.selected + 1).min(app.sites.len() - 1)
+                        }
+                        _ => app.scroll = app.scroll.saturating_add(3),
+                    },
+                    _ => {}
+                }
             }
-            KeyCode::Char(c @ '1'..='5') => {
-                app.view = View::ALL[(c as u8 - b'1') as usize];
-                app.scroll = 0;
+            Event::Key(key) => {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc if !app.help => break,
+                    KeyCode::Char('?') | KeyCode::F(1) => app.help = !app.help,
+                    KeyCode::Tab => {
+                        let i = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);
+                        app.view = View::ALL[(i + 1) % View::ALL.len()];
+                        app.scroll = 0;
+                    }
+                    KeyCode::Char(c @ '1'..='5') => {
+                        app.view = View::ALL[(c as u8 - b'1') as usize];
+                        app.scroll = 0;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => match app.view {
+                        View::Dashboard => {
+                            app.selected = (app.selected + 1).min(app.sites.len() - 1)
+                        }
+                        _ => app.scroll = app.scroll.saturating_add(1),
+                    },
+                    KeyCode::Up | KeyCode::Char('k') => match app.view {
+                        View::Dashboard => app.selected = app.selected.saturating_sub(1),
+                        _ => app.scroll = app.scroll.saturating_sub(1),
+                    },
+                    KeyCode::PageDown => app.scroll = app.scroll.saturating_add(10),
+                    KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(10),
+                    KeyCode::Char('g') => app.scroll = 0,
+                    KeyCode::Char('G') => app.scroll = u16::MAX,
+                    KeyCode::Char('f') => app.follow = !app.follow,
+                    KeyCode::Char('r') if !app.running() => start_run(app, recipe),
+                    KeyCode::Char('s') if !app.running() => app.cycle_scenario(),
+                    KeyCode::Char('x') if !app.running() => app.reset(),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    _ => {}
+                }
             }
-            KeyCode::Down | KeyCode::Char('j') => match app.view {
-                View::Dashboard => app.selected = (app.selected + 1).min(app.sites.len() - 1),
-                _ => app.scroll = app.scroll.saturating_add(1),
-            },
-            KeyCode::Up | KeyCode::Char('k') => match app.view {
-                View::Dashboard => app.selected = app.selected.saturating_sub(1),
-                _ => app.scroll = app.scroll.saturating_sub(1),
-            },
-            KeyCode::PageDown => app.scroll = app.scroll.saturating_add(10),
-            KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(10),
-            KeyCode::Char('g') => app.scroll = 0,
-            KeyCode::Char('G') => app.scroll = u16::MAX,
-            KeyCode::Char('f') => app.follow = !app.follow,
-            KeyCode::Char('r') if !app.running() => start_run(app, recipe),
-            KeyCode::Char('s') if !app.running() => app.cycle_scenario(),
-            KeyCode::Char('x') if !app.running() => app.reset(),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+            Event::Resize(_, _) => {}
             _ => {}
         }
     }
@@ -356,4 +541,10 @@ fn event_loop(
 
 fn io_err(e: std::io::Error) -> bpic_domain::Error {
     Box::new(e)
+}
+
+/// Last-resort error surface for a double-clicked Windows exe, where std
+/// streams go nowhere: log file + message box. A no-op elsewhere.
+pub fn report_fatal(msg: &str) {
+    win_console::fatal(msg)
 }

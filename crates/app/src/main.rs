@@ -7,6 +7,13 @@
 //! This file only parses arguments, prints a [`bpic::tools::Report`], and maps
 //! an [`Outcome`] to an exit status. The work lives in `tools`, which the MCP
 //! server calls too — so an agent cannot see a behaviour the CLI does not have.
+//!
+//! On Windows the binary is a GUI-subsystem exe: double-clicking it (no
+//! console yet) makes `bpic tui` allocate one and draw into it, so a click
+//! opens the station console instead of a flash of cmd. Launched from a
+//! terminal it behaves exactly like a console exe.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 
@@ -181,11 +188,37 @@ enum Cmd {
 
 fn main() {
     if let Err(e) = real_main() {
-        eprintln!("error: {e}");
+        report_error(&e);
         // Exit codes are part of the operator contract, not an implementation
         // detail: a storage preflight refusal exits 3 (see `durable::exit_code`).
         std::process::exit(bpic::durable::exit_code(&e) as i32);
     }
+}
+
+/// `eprintln!` panics when the standard streams are invalid handles — which
+/// is exactly the state of a double-clicked GUI-subsystem exe before the
+/// console exists. Never panic on the error path: surface the message where
+/// someone can still see it.
+fn report_error(e: &bpic_domain::Error) {
+    #[cfg(windows)]
+    {
+        if win_console_available() {
+            eprintln!("error: {e}");
+        } else {
+            bpic::tui::report_fatal(&format!("error: {e}"));
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("error: {e}");
+}
+
+#[cfg(windows)]
+fn win_console_available() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> isize;
+    }
+    unsafe { GetConsoleWindow() != 0 }
 }
 
 fn real_main() -> bpic_domain::Result<()> {

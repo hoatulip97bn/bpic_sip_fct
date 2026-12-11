@@ -14,26 +14,58 @@ use ratatui::{
 use super::state::{App, Phase, View};
 
 pub fn frame(app: &mut App, f: &mut Frame) {
+    // Hit regions belong to this frame only: clear first, so a click can never
+    // land on a rect a previous layout drew.
+    app.hit.tabs.clear();
+    app.hit.site_rows.clear();
+
     let chunks = Layout::vertical([
         Constraint::Length(3), // header
-        Constraint::Min(5),    // body
+        Constraint::Length(1), // pane tabs (clickable)
+        Constraint::Min(4),    // body
         Constraint::Length(1), // status bar
     ])
     .split(f.area());
 
     draw_header(app, f, chunks[0]);
+    draw_tabs(app, f, chunks[1]);
     match app.view {
-        View::Dashboard => draw_dashboard(app, f, chunks[1]),
-        View::Events => draw_list(app, f, chunks[1], event_lines(app)),
-        View::Uart => draw_list(app, f, chunks[1], app.site().uart_lines()),
-        View::Result => draw_list(app, f, chunks[1], result_lines(app)),
-        View::Recipe => draw_recipe(app, f, chunks[1]),
+        View::Dashboard => draw_dashboard(app, f, chunks[2]),
+        View::Events => draw_list(app, f, chunks[2], event_lines(app)),
+        View::Uart => draw_list(app, f, chunks[2], app.site().uart_lines()),
+        View::Result => draw_list(app, f, chunks[2], result_lines(app)),
+        View::Recipe => draw_recipe(app, f, chunks[2]),
     }
-    draw_status(app, f, chunks[2]);
+    draw_status(app, f, chunks[3]);
 
     if app.help {
         draw_help(f);
     }
+}
+
+/// The clickable pane strip. The recorded rects are what a mouse click is
+/// tested against — the visual and the hit target can never drift apart.
+fn draw_tabs(app: &mut App, f: &mut Frame, area: Rect) {
+    app.hit.tabs_y = area.y;
+    let mut spans: Vec<Span> = vec![Span::styled(
+        " panes ",
+        Style::default().fg(Color::DarkGray),
+    )];
+    let mut x = area.x + 7; // " panes " is 7 cells
+    for (i, v) in View::ALL.iter().enumerate() {
+        let label = format!("{}{}{}", i + 1, ':', v.title());
+        let style = if *v == app.view {
+            Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        let span = Span::styled(format!(" {label} "), style);
+        let w = span.width() as u16;
+        app.hit.tabs.push((x, x + w, *v));
+        x += w;
+        spans.push(span);
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn phase_style(p: Phase) -> Style {
@@ -121,6 +153,12 @@ fn draw_dashboard(app: &mut App, f: &mut Frame, area: Rect) {
     .header(header)
     .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
     .block(Block::default().title(" sites ").borders(Borders::ALL));
+
+    // Record where each site row landed: border(1) + table header(1) above the
+    // first row, one line per site.
+    app.hit.site_rows = (0..app.sites.len())
+        .map(|i| (cols[0].y + 2 + i as u16, i))
+        .collect();
 
     let mut state = ratatui::widgets::TableState::default();
     state.select(Some(app.selected));
@@ -294,6 +332,7 @@ fn draw_help(f: &mut Frame) {
         Line::from("          partial-frame / uncalibrated)"),
         Line::from(" x        reset the board (clears presentation, keeps journal)"),
         Line::from(""),
+        Line::from(" mouse    click pane tabs / site rows · wheel scrolls"),
         Line::from(" tab      next pane        1-5   jump to pane"),
         Line::from(" ↑ / k    select site / scroll up"),
         Line::from(" ↓ / j    select site / scroll down"),

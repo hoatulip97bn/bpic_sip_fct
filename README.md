@@ -54,6 +54,11 @@ cargo run -p bpic -- tui --recipe my.yaml          # console, explicit recipe
 
 In the console: `r` run · `s` cycle scenario · `x` reset board · `tab`/`1-5`
 switch panes (Dashboard/Events/UART/Result/Recipe) · `?` help · `q` quit.
+**Mouse works too**: click the pane tabs, click a site row to select it, wheel
+scrolls (moves selection on the dashboard). On Windows the exe is a
+GUI-subsystem binary — double-clicking it allocates a console and opens the
+station console directly, no cmd flash; fatal errors surface as a message box
+plus `%TEMP%\bpic_tui.log` instead of a silent panic.
 Finished runs write `bpic-tui-<run_id>.jsonl`, which `replay`/`result`/
 `uart-log` read back unchanged.
 
