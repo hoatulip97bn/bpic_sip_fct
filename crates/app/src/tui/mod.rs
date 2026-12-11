@@ -30,7 +30,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use bpic_domain::Result;
 use bpic_flow::{compile_yaml, lint, IrRecipe};
 
-use state::{App, Msg, Phase, View};
+use state::{App, McuRow, Msg, Phase, View};
 
 /// Options the `tui` subcommand parses; all of them exist on `run` too, so
 /// the console cannot be pointed at behaviour the CLI does not have.
@@ -117,6 +117,7 @@ pub fn run(args: TuiArgs) -> Result<()> {
     app.recipe = Some(recipe.clone());
     app.lint_warnings = lint_warnings;
     app.status = format!("recipe: {recipe_desc} — press r to run (sim)");
+    start_mcu_monitor(&mut app);
 
     if let Some(journal) = &args.replay {
         load_journal(&mut app, journal)?;
@@ -225,6 +226,7 @@ fn drain(app: &mut App) {
                 }
                 app.finished_sites += 1;
             }
+            Ok(Msg::Mcu(rows)) => app.mcu_rows = rows,
             Err(std::sync::mpsc::TryRecvError::Empty) => break,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 // Every worker went away; nothing more will stream.
@@ -244,6 +246,133 @@ fn drain(app: &mut App) {
         if let Err(e) = write_journal(app) {
             app.status = format!("run complete, but journal write failed: {e}");
         }
+    }
+    check_mcu_reload(app);
+}
+
+// ------------------------------------------------------------------ MCU links
+
+/// Where the MCU device config lives: next to the exe first (the deployed
+/// station PC), then the working directory. If neither exists the console
+/// writes the sample into the exe directory so there is something to edit.
+fn locate_mcu_config() -> std::path::PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("mcu_devices.toml")));
+    if let Some(p) = &exe_dir {
+        if p.exists() {
+            return p.clone();
+        }
+    }
+    let cwd = std::path::Path::new("mcu_devices.toml").to_path_buf();
+    if cwd.exists() {
+        return cwd;
+    }
+    exe_dir.unwrap_or(cwd)
+}
+
+/// Start the MCU liveness monitor: same config file and same probe verdicts
+/// as the standalone `bpic-gui` — one definition of ONLINE for the whole
+/// station. On Windows a background thread sweeps every link over its serial
+/// port; elsewhere the pane still lists the configured MCUs, honestly
+/// labelled NOT PROBED (this OS has no serial stack for them).
+fn start_mcu_monitor(app: &mut App) {
+    let path = locate_mcu_config();
+    app.mcu_cfg_path = path.clone();
+    let (cfg, notice) = bpic_gui::config::load_or_create_sample(&path);
+    app.mcu_cfg_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+
+    let base_note = match notice {
+        Some(n) => n,
+        None if cfg.mcu.is_empty() => {
+            String::from("no [[mcu]] entries — edit the config to add WIB/TIB links")
+        }
+        None => format!(
+            "probing every {} ms — saving the config hot-reloads",
+            cfg.device.poll_interval_ms.clamp(200, 60_000)
+        ),
+    };
+
+    #[cfg(windows)]
+    {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(cfg));
+        let (tx, rx) = std::sync::mpsc::channel::<bpic_gui::poll::Sweep>();
+        // Bridge: sweep verdicts -> console messages. When the console is
+        // gone its receiver drops and the poller exits on its next send —
+        // no stop flag to thread through the view model.
+        let ctx = app.tx.clone();
+        std::thread::spawn(move || {
+            for sweep in rx {
+                let rows: Vec<McuRow> = sweep.rows.iter().map(snapshot_row).collect();
+                if ctx.send(Msg::Mcu(rows)).is_err() {
+                    break;
+                }
+            }
+        });
+        let worker_cfg = std::sync::Arc::clone(&shared);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn(move || bpic_gui::poll::poll_loop(worker_cfg, tx, stop));
+        app.mcu_shared = Some(shared);
+        app.mcu_note = base_note;
+    }
+    #[cfg(not(windows))]
+    {
+        app.mcu_rows = config_rows(&cfg);
+        app.mcu_note = format!(
+            "{base_note} — serial probing runs on the Windows station PC; this pane lists the config here"
+        );
+    }
+}
+
+#[cfg(windows)]
+fn snapshot_row(s: &bpic_gui::poll::McuSnapshot) -> McuRow {
+    McuRow {
+        label: s.label.clone(),
+        port: s.port.clone(),
+        state: s.state.label().to_string(),
+        detail: s.detail.clone(),
+        age_ms: s.age_ms,
+    }
+}
+
+/// Configured-but-not-probed rows: the fallback when no poller thread is
+/// running (non-Windows, or a platform without serial probing). The pane
+/// says so in words rather than pretending a verdict.
+fn config_rows(cfg: &bpic_gui::config::DeviceConfig) -> Vec<McuRow> {
+    cfg.mcu
+        .iter()
+        .map(|m| McuRow {
+            label: m.display_label(),
+            port: m.port.clone(),
+            state: String::from("NOT PROBED"),
+            detail: String::from("serial probing is Windows-only; edit + save to reload"),
+            age_ms: None,
+        })
+        .collect()
+}
+
+/// Hot-reload the device config when the file changed on disk — the same
+/// contract the standalone monitor keeps: save the edit, no restart.
+fn check_mcu_reload(app: &mut App) {
+    let Ok(mtime) = std::fs::metadata(&app.mcu_cfg_path).and_then(|m| m.modified()) else {
+        return;
+    };
+    if app.mcu_cfg_mtime == Some(mtime) {
+        return;
+    }
+    app.mcu_cfg_mtime = Some(mtime);
+    match bpic_gui::config::load(&app.mcu_cfg_path) {
+        Ok(cfg) => {
+            if let Some(shared) = &app.mcu_shared {
+                if let Ok(mut guard) = shared.lock() {
+                    *guard = cfg.clone();
+                }
+            } else {
+                app.mcu_rows = config_rows(&cfg);
+            }
+            app.mcu_note = format!("config reloaded: {} MCU(s)", cfg.mcu.len());
+        }
+        Err(e) => app.mcu_note = format!("config reload failed: {e}"),
     }
 }
 
@@ -499,23 +628,81 @@ fn event_loop(
                     continue;
                 }
                 // Vim is the keymap: h/l move across panes, j/k through rows
-                // and lines, gg/G to the ends, d/u half-pages. Any other key
-                // cancels a pending `g`, exactly like vim resolving an
-                // incomplete mapping.
+                // and lines, gg/G to the ends, d/u half-pages, v/Esc visual
+                // mode. Any other key cancels a pending `g`, exactly like vim
+                // resolving an incomplete mapping.
                 app.pending_g = false;
+
+                // Esc is the UI escape hatch, never "quit": close help, then
+                // leave visual mode. `q` remains the only quit.
+                if key.code == KeyCode::Esc && app.help {
+                    app.help = false;
+                    continue;
+                }
+
+                // Visual mode: j/k extend the selection, y yanks it, v/Esc
+                // return to normal. Any other key drops out of visual and
+                // falls through to the normal keymap (vim would error; a
+                // status line is friendlier than a stuck mode).
+                if app.visual && !app.help {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('v') => {
+                            app.visual = false;
+                            app.status = String::from("normal mode");
+                            continue;
+                        }
+                        KeyCode::Char('y') => {
+                            yank(app);
+                            continue;
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            visual_move(app, 1);
+                            continue;
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            visual_move(app, -1);
+                            continue;
+                        }
+                        _ => {
+                            app.visual = false;
+                            app.status = String::from("visual mode dropped");
+                        }
+                    }
+                }
+
                 match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc if !app.help => break,
+                    KeyCode::Char('q') => break,
                     KeyCode::Char('?') | KeyCode::F(1) => app.help = !app.help,
-                    KeyCode::Char('h') => {
+                    KeyCode::Char('h') | KeyCode::Char('l') | KeyCode::Char('m') => {
+                        app.visual = false; // a selection does not span panes
+                        let delta = match key.code {
+                            KeyCode::Char('h') => View::ALL.len() - 1,
+                            KeyCode::Char('l') => 1,
+                            _ => 0,
+                        };
                         let i = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);
-                        app.view = View::ALL[(i + View::ALL.len() - 1) % View::ALL.len()];
+                        app.view = if key.code == KeyCode::Char('m') {
+                            View::Mcu
+                        } else {
+                            View::ALL[(i + delta) % View::ALL.len()]
+                        };
                         app.scroll = 0;
                     }
-                    KeyCode::Char('l') => {
-                        let i = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);
-                        app.view = View::ALL[(i + 1) % View::ALL.len()];
-                        app.scroll = 0;
-                    }
+                    KeyCode::Char('v') => match draw::pane_lines(app) {
+                        Some(lines) if !lines.is_empty() => {
+                            app.visual = true;
+                            app.anchor = app.scroll as usize;
+                            app.cursor = app.scroll as usize;
+                            app.status = format!(
+                                "visual: {} line(s) — j/k extend, y yank, Esc normal",
+                                lines.len()
+                            );
+                        }
+                        _ => {
+                            app.status =
+                                String::from("visual mode needs a list pane (Events/UART/Result)")
+                        }
+                    },
                     KeyCode::Char('j') | KeyCode::Down => match app.view {
                         View::Dashboard => {
                             app.selected = (app.selected + 1).min(app.sites.len() - 1)
@@ -553,6 +740,151 @@ fn event_loop(
 
 fn io_err(e: std::io::Error) -> bpic_domain::Error {
     Box::new(e)
+}
+
+// ------------------------------------------------------------ visual / yank
+
+/// Move the visual cursor by `delta` lines, clamped to the pane, keeping it
+/// inside the viewport the way vim keeps the cursor visible.
+fn visual_move(app: &mut App, delta: i64) {
+    let Some(lines) = draw::pane_lines(app) else {
+        return;
+    };
+    let last = lines.len().saturating_sub(1) as i64;
+    let next = (app.cursor as i64 + delta).clamp(0, last) as usize;
+    app.cursor = next;
+    // Viewport height is unknown to the view model; the terminal is.
+    let viewport = crossterm::terminal::size()
+        .map(|(_, h)| h.saturating_sub(7) as i64)
+        .unwrap_or(20);
+    if (next as i64) < app.scroll as i64 {
+        app.scroll = next as u16;
+    } else if (next as i64) >= app.scroll as i64 + viewport {
+        app.scroll = (next as u16).saturating_sub(viewport as u16);
+    }
+}
+
+/// `y`: copy the selected lines to the system clipboard. If no clipboard
+/// exists on this machine, the selection still has to land *somewhere*
+/// honest — a file in the working directory, with the path in the status.
+fn yank(app: &mut App) {
+    let Some(lines) = draw::pane_lines(app) else {
+        app.status = String::from("yank needs a list pane (Events/UART/Result)");
+        return;
+    };
+    let (a, b) = draw::visual_range(app).unwrap_or((0, 0));
+    let (a, b) = (a.min(lines.len()), b.min(lines.len()));
+    if a >= b {
+        app.status = String::from("nothing selected");
+        return;
+    }
+    let text = lines[a..b].join("\n");
+    match copy_to_clipboard(&text) {
+        Ok(how) => {
+            app.status = format!("yanked {} line(s) -> {how}", b - a);
+        }
+        Err(why) => {
+            let path = std::env::current_dir()
+                .map(|d| d.join("bpic-yank.txt"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("bpic-yank.txt"));
+            match std::fs::write(&path, &text) {
+                Ok(()) => {
+                    app.status = format!(
+                        "clipboard unavailable ({why}); wrote {} to {}",
+                        b - a,
+                        path.display()
+                    )
+                }
+                Err(e) => app.status = format!("yank failed: clipboard: {why}; file: {e}"),
+            }
+        }
+    }
+    app.visual = false;
+}
+
+/// Copy text to the system clipboard. Windows uses the Win32 clipboard
+/// directly (zero dependencies, same philosophy as the rest of the crate);
+/// Unix tries `wl-copy` then `xclip`, and reports failure otherwise so the
+/// caller can fall back to a file.
+#[cfg(windows)]
+fn copy_to_clipboard(text: &str) -> std::result::Result<String, String> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GlobalAlloc(flags: u32, size: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn SetClipboardData(fmt: u32, mem: *mut c_void) -> *mut c_void;
+    }
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
+
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err(String::from("OpenClipboard failed"));
+        }
+        let rc = (|| {
+            EmptyClipboard();
+            let bytes = wide.len() * 2;
+            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if mem.is_null() {
+                return Err(String::from("GlobalAlloc failed"));
+            }
+            let dst = GlobalLock(mem) as *mut u16;
+            if dst.is_null() {
+                return Err(String::from("GlobalLock failed"));
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            GlobalUnlock(mem);
+            if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+                return Err(String::from("SetClipboardData failed"));
+            }
+            Ok(())
+        })();
+        CloseClipboard();
+        rc?;
+    }
+    Ok(String::from("system clipboard"))
+}
+
+#[cfg(not(windows))]
+fn copy_to_clipboard(text: &str) -> std::result::Result<String, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut last = String::from("no clipboard tool found");
+    for (tool, args) in [
+        ("wl-copy", vec![]),
+        ("xclip", vec!["-selection", "clipboard"]),
+    ] {
+        let Ok(mut child) = Command::new(tool)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            last = format!("{tool} not available");
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_err() {
+                last = format!("{tool} rejected the text");
+                let _ = child.wait();
+                continue;
+            }
+        }
+        match child.wait() {
+            Ok(st) if st.success() => return Ok(String::from(tool)),
+            Ok(_) => last = format!("{tool} exited non-zero"),
+            Err(e) => last = format!("{tool}: {e}"),
+        }
+    }
+    Err(last)
 }
 
 /// Last-resort error surface for a double-clicked Windows exe, where std

@@ -22,6 +22,7 @@ bpic-handler = { workspace = true }
 bpic-plugin-host = { workspace = true }
 bpic-ui-profile = { workspace = true }
 bpic-mcp = { workspace = true }
+bpic-gui = { workspace = true }
 bpic-ui = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }

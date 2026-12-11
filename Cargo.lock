@@ -80,6 +80,7 @@ dependencies = [
  "bpic-cyg",
  "bpic-domain",
  "bpic-flow",
+ "bpic-gui",
  "bpic-hal",
  "bpic-handler",
  "bpic-mcp",

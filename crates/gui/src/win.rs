@@ -17,8 +17,8 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use crate::config::{self, DeviceConfig};
-use crate::poll::{State, Sweep};
+use bpic_gui::config::{self, DeviceConfig};
+use bpic_gui::poll::{State, Sweep};
 
 // --- FFI types (windef.h / winuser.h) ---
 type Handle = *mut c_void;
@@ -289,7 +289,7 @@ fn check_config_reload(app: &mut App) {
 
 // --- painting (GDI, double-buffered against flicker) ---
 
-use crate::poll::McuSnapshot;
+use bpic_gui::poll::McuSnapshot;
 
 const ROW_H: i32 = 30;
 const HEADER_H: i32 = 100;

@@ -16,9 +16,6 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod config;
-#[cfg(windows)]
-mod poll;
 #[cfg(windows)]
 mod win;
 
@@ -68,7 +65,7 @@ fn windows_main() {
             p.push("mcu_devices.toml");
             p
         });
-    let (cfg, notice) = config::load_or_create_sample(&cfg_path);
+    let (cfg, notice) = bpic_gui::config::load_or_create_sample(&cfg_path);
     crate::log(&format!(
         "start: {} mcu(s), notice={:?}",
         cfg.count(),
@@ -82,7 +79,7 @@ fn windows_main() {
     // Poller thread: sweeps the list, ships snapshots to the UI thread.
     let worker_cfg = Arc::clone(&shared);
     let worker_stop = Arc::clone(&stop);
-    let worker = std::thread::spawn(move || poll::poll_loop(worker_cfg, tx, worker_stop));
+    let worker = std::thread::spawn(move || bpic_gui::poll::poll_loop(worker_cfg, tx, worker_stop));
 
     let code = win::run(win::Launch {
         cfg: shared,

@@ -22,15 +22,17 @@ pub enum View {
     Uart,
     Result,
     Recipe,
+    Mcu,
 }
 
 impl View {
-    pub const ALL: [View; 5] = [
+    pub const ALL: [View; 6] = [
         View::Dashboard,
         View::Events,
         View::Uart,
         View::Result,
         View::Recipe,
+        View::Mcu,
     ];
 
     pub fn title(&self) -> &'static str {
@@ -40,8 +42,23 @@ impl View {
             View::Uart => "UART LOG",
             View::Result => "RESULT",
             View::Recipe => "RECIPE / LINT",
+            View::Mcu => "MCU LINKS",
         }
     }
+}
+
+/// One MCU link as the console shows it. The `state` text is the probe
+/// verdict in words — `bpic-gui`'s vocabulary (ONLINE / OFFLINE / LINK
+/// ERROR), plus NOT PROBED where no serial stack exists on this OS. The
+/// word, not the colour, is the signal.
+#[derive(Debug, Clone)]
+pub struct McuRow {
+    pub label: String,
+    pub port: String,
+    pub state: String,
+    pub detail: String,
+    /// ms since last ONLINE (None = never seen online this session)
+    pub age_ms: Option<u128>,
 }
 
 /// What a site's run is doing right now. `Idle` is the pre-run and post-reset
@@ -168,7 +185,7 @@ impl SiteState {
     }
 }
 
-/// Messages the run workers send to the console loop.
+/// Messages the run workers and the MCU poller send to the console loop.
 pub enum Msg {
     /// One event, streamed as it was recorded.
     Ev(RunEvent),
@@ -177,6 +194,11 @@ pub enum Msg {
     /// A site's session failed to start or blew up; the reason is shown, not
     /// swallowed.
     SiteErr { site: u16, err: String },
+    /// A completed MCU liveness sweep (the poller's latest verdicts).
+    /// On non-Windows builds nothing constructs it yet (the pane is filled
+    /// from the config directly), hence the allow.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Mcu(Vec<McuRow>),
 }
 
 /// Screen regions the last frame drew, so a mouse click can be mapped back
@@ -218,6 +240,25 @@ pub struct App {
     /// Vim's `g` waits for its second half: `gg` jumps to the top of the
     /// list. A lone `g` does nothing until the next key resolves it.
     pub pending_g: bool,
+    /// Visual mode (vim): `v` selects a range of lines in a list pane,
+    /// `j`/`k` extend it, `y` yanks it to the clipboard, `Esc` returns to
+    /// normal mode.
+    pub visual: bool,
+    /// Start of the visual selection (absolute line index).
+    pub anchor: usize,
+    /// End of the visual selection; `j`/`k` move it while visual is on.
+    pub cursor: usize,
+    /// Latest MCU liveness sweep (empty until the first poll or config load).
+    pub mcu_rows: Vec<McuRow>,
+    /// Where the device config lives, and why the pane may be inert.
+    pub mcu_note: String,
+    pub mcu_cfg_path: std::path::PathBuf,
+    /// mtime of the config file at last reload — saving an edit hot-reloads,
+    /// the same contract the standalone monitor keeps.
+    pub mcu_cfg_mtime: Option<std::time::SystemTime>,
+    /// The config shared with the Windows poller thread (hot-reload swaps
+    /// its contents in place). None where no poller runs.
+    pub mcu_shared: Option<std::sync::Arc<std::sync::Mutex<bpic_gui::config::DeviceConfig>>>,
     /// What the last frame drew where — mouse hit-testing.
     pub hit: HitRegions,
     pub recipe: Option<IrRecipe>,
@@ -258,6 +299,14 @@ impl App {
             journal_path: None,
             journal_written: false,
             pending_g: false,
+            visual: false,
+            anchor: 0,
+            cursor: 0,
+            mcu_rows: Vec::new(),
+            mcu_note: String::new(),
+            mcu_cfg_path: std::path::PathBuf::from("mcu_devices.toml"),
+            mcu_cfg_mtime: None,
+            mcu_shared: None,
             hit: HitRegions::default(),
             recipe: None,
             lint_warnings: Vec::new(),
