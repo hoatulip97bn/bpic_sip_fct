@@ -51,7 +51,9 @@ pub fn frame(app: &mut App, f: &mut Frame) {
     }
     draw_footer(app, f, chunks[3]);
 
-    if app.help {
+    if app.login_open {
+        draw_login_overlay(app, f, size);
+    } else if app.help {
         draw_help(f);
     } else if app.mode_open {
         draw_mode_picker(app, f, size);
@@ -150,6 +152,13 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
     } else {
         format!("  ·  mcu {online}/{}", app.mcu_rows.len())
     };
+    // Signed-in identity (`L`). "—" when nobody is signed in — absent data
+    // renders as absent data, never as a blank that could be misread. The
+    // role tag is text (ENG/OPR), so the header never depends on colour.
+    let user_part = match &app.session {
+        Some(s) => format!("  ·  user:{}({})", s.name, s.role.tag()),
+        None => String::from("  ·  user:—"),
+    };
     let top = Line::from(vec![
         Span::styled(
             " BPIC ",
@@ -169,6 +178,7 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
         ),
         Span::raw("  handler:SIM  mes:—"),
         Span::styled(mcu_part, Style::default().fg(Color::DarkGray)),
+        Span::styled(user_part, Style::default().fg(Color::DarkGray)),
     ]);
     let recipe_id = app.recipe.as_ref().map(|r| r.id.as_str()).unwrap_or("—");
     let bottom = Line::from(Span::styled(
@@ -567,6 +577,58 @@ fn draw_trace_overlay(app: &App, f: &mut Frame, area: Rect) {
 /// highlighted entry is the candidate, the current mode is labelled, and an
 /// unservable mode shows its refusal reason right beside it — this overlay is
 /// the whole answer to "how do I switch modes, and why can't I?".
+/// The sign-in overlay (`L`). The password renders as one `*` per character —
+/// what was typed never appears on screen, and the store keeps only hashes.
+fn draw_login_overlay(app: &App, f: &mut Frame, area: Rect) {
+    let focus = |on: bool| {
+        if on {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        }
+    };
+    let mut body = vec![
+        Line::from(Span::styled(
+            "sign in — engineer views",
+            Style::default().bold(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw(" name      "),
+            Span::styled(app.login_name.clone(), focus(!app.login_pw_focus)),
+        ]),
+        Line::from(vec![
+            Span::raw(" password  "),
+            Span::styled(
+                "*".repeat(app.login_pw.chars().count()),
+                focus(app.login_pw_focus),
+            ),
+        ]),
+        Line::from(""),
+    ];
+    if let Some(e) = &app.login_error {
+        body.push(Line::from(Span::styled(
+            format!(" {e}"),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    body.push(Line::from(Span::styled(
+        " accounts: bpic users add — Tab field · Enter sign in · Esc cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+    let rect = centered(64, body.len() as u16 + 2, area);
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(body).block(
+            Block::default()
+                .title(" sign in ")
+                .borders(Borders::ALL)
+                .style(Style::default().bg(Color::Black)),
+        ),
+        rect,
+    );
+}
+
 fn draw_mode_picker(app: &App, f: &mut Frame, area: Rect) {
     let mut body = vec![
         Line::from(Span::styled(
@@ -1036,6 +1098,7 @@ fn hint_strings(app: &App) -> Vec<String> {
         String::from("/:filter"),
         String::from("1-6:pane"),
         String::from("M:mode"),
+        String::from("L:sign-in"),
         String::from("h/l:pane"),
         String::from("j/k:move"),
         String::from("d/u:page"),
@@ -1065,9 +1128,9 @@ fn draw_help(f: &mut Frame) {
         Line::from(" h / l    pane left/right       j/k down / select site"),
         Line::from(" d / u    half-page             gg/G top/bottom · f follow"),
         Line::from(" Enter    site detail (when the pane is folded, < 100 cols)"),
-        Line::from(" F2       station health        F3  engineering trace (audit)"),
+        Line::from(" F2       station health        F3  engineering trace — engineer (L)"),
         Line::from(" v        visual mode: j/k extend · y yank to clipboard"),
-        Line::from(" ?        this help             q / Ctrl+C  quit"),
+        Line::from(" ?  this help    L  sign in/out   q / Ctrl+C  quit"),
         Line::from(" Esc      close help/overlay, leave visual — never quits"),
         Line::from(" mouse    click tabs/rows · wheel scrolls (Shift = text select)"),
         Line::from(""),
@@ -1143,6 +1206,8 @@ fn ellipsize(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::state::Session;
+    use crate::users::Role;
     use ratatui::{backend::TestBackend, Terminal};
 
     /// Render one frame of the given app at `w`x`h` and return the buffer as
@@ -1337,5 +1402,34 @@ mod tests {
         assert!(text.contains("refused"), "the others must show as refused");
         assert!(text.contains("(current)"), "the active mode must be labelled");
         assert!(text.contains('>'), "the highlighted candidate must be marked");
+    }
+    /// The header shows who is signed in — "—" when nobody is (absent data
+    /// renders as absent data), and the role tag is text, never colour alone.
+    #[test]
+    fn the_header_shows_signed_in_identity() {
+        let mut app = App::new("R1", 4, "run-user");
+        let text = render(&mut app, 100, 30).join("\n");
+        assert!(text.contains("user:\u{2014}"), "unsigned header: {text}");
+        app.session = Some(Session {
+            name: "eng1".into(),
+            role: Role::Engineer,
+        });
+        let text = render(&mut app, 100, 30).join("\n");
+        assert!(text.contains("user:eng1(ENG)"), "signed header: {text}");
+    }
+
+    /// The overlay masks the password: the name is visible, the password is
+    /// stars, and the hint says where accounts come from.
+    #[test]
+    fn the_login_overlay_masks_the_password() {
+        let mut app = App::new("R1", 4, "run-login");
+        app.login_open = true;
+        app.login_name = "eng1".into();
+        app.login_pw = "hunter2".into();
+        let text = render(&mut app, 100, 30).join("\n");
+        assert!(text.contains("eng1"));
+        assert!(!text.contains("hunter2"), "the password must never render");
+        assert!(text.contains("******"), "one star per character");
+        assert!(text.contains("bpic users add"), "the overlay names the account source");
     }
 }

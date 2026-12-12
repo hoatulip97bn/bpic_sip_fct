@@ -31,7 +31,8 @@ use bpic_domain::Result;
 use bpic_flow::{compile_yaml, lint, IrRecipe};
 use crate::{ModeAvailability, StationMode};
 
-use state::{App, McuRow, Msg, Phase, View};
+use state::{App, McuRow, Msg, Phase, Session, View};
+use crate::users::Role;
 
 /// Options the `tui` subcommand parses; all of them exist on `run` too, so
 /// the console cannot be pointed at behaviour the CLI does not have.
@@ -752,6 +753,45 @@ fn event_loop(
                     continue;
                 }
 
+                // Sign-in overlay (`L`): every key is entry text — Tab moves
+                // between name and password, Enter advances (then signs in),
+                // Backspace deletes, Esc cancels. A typed password is never a
+                // command, exactly like the filter.
+                if app.login_open {
+                    match key.code {
+                        KeyCode::Esc => {
+                            app.login_open = false;
+                            app.login_name.clear();
+                            app.login_pw.clear();
+                            app.login_error = None;
+                        }
+                        KeyCode::Tab => app.login_pw_focus = !app.login_pw_focus,
+                        KeyCode::Enter => {
+                            if app.login_pw_focus {
+                                try_sign_in(app);
+                            } else {
+                                app.login_pw_focus = true;
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            if app.login_pw_focus {
+                                app.login_pw.pop();
+                            } else {
+                                app.login_name.pop();
+                            }
+                        }
+                        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            if app.login_pw_focus {
+                                app.login_pw.push(c);
+                            } else {
+                                app.login_name.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
                 // The mode picker traps focus: j/k move the candidate, Enter
                 // applies it (an unservable mode is refused with its reason),
                 // M/Esc close it. Navigation must not run behind an open modal.
@@ -888,12 +928,45 @@ fn event_loop(
                         app.trace_open = false;
                         app.status = String::from("station health — F2/Esc close");
                     }
+                    // The engineering trace is the audit view — engineer
+                    // territory. Without a verified engineer sign-in the key
+                    // refuses with the reason instead of opening the overlay:
+                    // the console presents, and the gate is a refusal, never
+                    // a silent downgrade.
                     KeyCode::F(3) => {
-                        app.trace_open = true;
-                        app.help = false;
-                        app.detail_open = false;
-                        app.health_open = false;
-                        app.status = String::from("engineering trace — F3/Esc close, j/k scroll");
+                        if app.session.as_ref().map(|s| s.role) == Some(Role::Engineer) {
+                            app.trace_open = true;
+                            app.help = false;
+                            app.detail_open = false;
+                            app.health_open = false;
+                            app.status =
+                                String::from("engineering trace — F3/Esc close, j/k scroll");
+                        } else {
+                            app.status = String::from(
+                                "engineering trace needs an engineer sign-in (L)",
+                            );
+                        }
+                    }
+                    // `L`: sign in when nobody is signed in, sign out when
+                    // somebody is. Both are one keystroke; signing out never
+                    // needs confirmation because signing back in is equally
+                    // cheap and the session is per-process anyway.
+                    KeyCode::Char('L') => {
+                        if let Some(s) = app.session.take() {
+                            app.status = format!("signed out {}", s.name);
+                        } else {
+                            app.login_open = true;
+                            app.login_name.clear();
+                            app.login_pw.clear();
+                            app.login_pw_focus = false;
+                            app.login_error = None;
+                            app.help = false;
+                            app.mode_open = false;
+                            app.health_open = false;
+                            app.trace_open = false;
+                            app.detail_open = false;
+                            app.status = String::from("sign in — name, Tab, password, Enter");
+                        }
                     }
                     // The station mode picker (M): the discoverable answer to
                     // "how do I switch modes?" — it opens with the current
@@ -1032,6 +1105,34 @@ fn event_loop(
 }
 
 /// The quit keys: `q`, and Ctrl+C (raw mode delivers it as a key event).
+/// Verify the typed credentials against `<data-dir>/users.toml` (re-read on
+/// every attempt, so an account added while the console runs works without a
+/// restart). The password is consumed either way: it lives in memory for the
+/// length of one check and nowhere else. A broken store surfaces its parse
+/// error — accounts must not silently vanish.
+fn try_sign_in(app: &mut App) {
+    let name = app.login_name.trim().to_string();
+    let pw = std::mem::take(&mut app.login_pw);
+    match crate::users::UserStore::load(&app.data_dir) {
+        Ok(store) => match store.verify(&name, &pw) {
+            Some(role) => {
+                app.session = Some(Session {
+                    name: name.clone(),
+                    role,
+                });
+                app.login_open = false;
+                app.login_name.clear();
+                app.login_error = None;
+                app.status = format!("signed in {} ({})", name, role.tag());
+            }
+            None => {
+                app.login_error = Some(String::from("wrong username or password"));
+            }
+        },
+        Err(e) => app.login_error = Some(e),
+    }
+}
+
 /// Apply the highlighted mode. R1 serves SIM only: every other mode is
 /// refused with its reason — a refusal is a message, never a state change —
 /// and a switch is never silent: the status line says what happened.
@@ -1246,5 +1347,72 @@ mod tests {
         select_mode(&mut app);
         assert_eq!(app.mode, StationMode::Sim);
         assert!(app.status.contains("already in SIM"), "{}", app.status);
+    }
+    fn temp_data_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("bpic-signin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sign_in_verifies_against_the_user_store() {
+        let dd = temp_data_dir("ok");
+        let mut store = crate::users::UserStore::default();
+        store.add("eng1", crate::users::Role::Engineer, "hunter2").unwrap();
+        store.add("op1", crate::users::Role::Operator, "op-pass").unwrap();
+        store.save(&dd).unwrap();
+
+        let mut app = App::new("cyg", 1, "R-T");
+        app.data_dir = dd.clone();
+
+        // wrong password: the overlay stays open, the error says why, and the
+        // typed password is consumed either way
+        app.login_open = true;
+        app.login_name = "eng1".into();
+        app.login_pw = "nope".into();
+        try_sign_in(&mut app);
+        assert!(app.session.is_none());
+        assert!(app.login_open);
+        assert_eq!(
+            app.login_error.as_deref(),
+            Some("wrong username or password")
+        );
+        assert!(app.login_pw.is_empty());
+
+        // right password, engineer: session holds name+role, overlay closes
+        app.login_pw = "hunter2".into();
+        try_sign_in(&mut app);
+        assert!(!app.login_open);
+        assert_eq!(
+            app.session,
+            Some(Session {
+                name: "eng1".into(),
+                role: Role::Engineer
+            })
+        );
+        assert!(app.status.contains("signed in eng1"));
+
+        // the operator account verifies too — its role is just narrower
+        app.session = None;
+        app.login_name = "op1".into();
+        app.login_pw = "op-pass".into();
+        try_sign_in(&mut app);
+        assert_eq!(app.session.map(|s| s.role), Some(Role::Operator));
+        std::fs::remove_dir_all(&dd).ok();
+    }
+
+    #[test]
+    fn a_broken_store_surfaces_its_error_instead_of_signing_anyone_in() {
+        let dd = temp_data_dir("broken");
+        std::fs::write(dd.join("users.toml"), "not toml [[").unwrap();
+        let mut app = App::new("cyg", 1, "R-T");
+        app.data_dir = dd.clone();
+        app.login_name = "eng1".into();
+        app.login_pw = "hunter2".into();
+        try_sign_in(&mut app);
+        assert!(app.session.is_none());
+        assert!(app.login_error.unwrap().contains("parse"));
+        std::fs::remove_dir_all(&dd).ok();
     }
 }

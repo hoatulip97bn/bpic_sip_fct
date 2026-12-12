@@ -11,7 +11,7 @@ use bpic_domain::event::{EventKind, RunEvent};
 use bpic_flow::IrRecipe;
 use bpic_sim::Scenario;
 
-use crate::{result, uart_log, StationMode};
+use crate::{result, uart_log, users::Role, StationMode};
 
 /// The panes the console can show. `1`..=`6` select them directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -400,6 +400,16 @@ pub const DETAIL_FOLD_WIDTH: u16 = 100;
 pub const MCU_EVIDENCE_FOLD_WIDTH: u16 = 90;
 pub const MCU_AGE_FOLD_WIDTH: u16 = 72;
 
+/// A verified sign-in for this process (`L`). Deliberately *not* persisted
+/// across restarts: a privileged session that survives a reboot is an
+/// unattended engineer seat, and "the console comes back ready to test"
+/// means the operator console — signing in again is two keystrokes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub name: String,
+    pub role: Role,
+}
+
 /// Everything the console holds.
 pub struct App {
     pub view: View,
@@ -413,6 +423,16 @@ pub struct App {
     /// The mode picker overlay (`M`) and the highlighted mode.
     pub mode_open: bool,
     pub mode_selected: usize,
+    /// The verified sign-in, if any (`L`). Engineer-gated views check this.
+    pub session: Option<Session>,
+    /// The sign-in overlay (`L`): the typed name, the typed password (in
+    /// memory only — the store hashes it, the overlay masks it), which
+    /// field has focus, and the last failure reason.
+    pub login_open: bool,
+    pub login_name: String,
+    pub login_pw: String,
+    pub login_pw_focus: bool,
+    pub login_error: Option<String>,
     pub profile: String,
     pub run_id: String,
     /// Lot / route / operator identity for the header. SIM records none of
@@ -519,6 +539,12 @@ impl App {
             mode: StationMode::default(),
             mode_open: false,
             mode_selected: 0,
+            session: None,
+            login_open: false,
+            login_name: String::new(),
+            login_pw: String::new(),
+            login_pw_focus: false,
+            login_error: None,
             profile: profile.to_string(),
             run_id: run_id.to_string(),
             lot: None,
