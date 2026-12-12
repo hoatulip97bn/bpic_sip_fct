@@ -196,6 +196,13 @@ pub fn summarise(events: &[RunEvent]) -> RunSummary {
         (0, 0, Some("pass")) if s.finished => RunVerdict::Pass,
         (n, 0, _) if n > 0 => RunVerdict::Refused,
         (0, n, _) if n > 0 => RunVerdict::Fail,
+        // A measure-only run carries no verdict event — its verdict is its
+        // steps. Finished with everything that ran passed is a pass, exactly
+        // how the vendor derives the sequence result from the items that ran
+        // (sequencer.py). An operator stop (not_run) is never a pass.
+        (0, 0, None) if s.finished && s.steps_passed > 0 && s.steps_not_run == 0 => {
+            RunVerdict::Pass
+        }
         _ => RunVerdict::Incomplete,
     };
     s
@@ -308,5 +315,63 @@ mod tests {
         assert_eq!(s.verdict, RunVerdict::Refused);
         assert_eq!(s.steps_refused, 1);
         assert_eq!(s.steps_failed, 0);
+    }
+
+    #[test]
+    fn a_measure_only_run_passes_on_its_steps_alone() {
+        // A plan without validate steps carries no verdict event. The vendor
+        // derives the sequence result from the items that ran, so a finished
+        // run with everything passed is a pass — never "incomplete".
+        let mut ev = EventBuilder::new("R-MEAS", "A1");
+        let mut v = vec![ev.event(0, EventKind::RunStarted, serde_json::json!({}))];
+        for i in 0..3 {
+            ev.with_step(StepRef {
+                name: format!("item{i}"),
+                index: i,
+            });
+            v.push(ev.event(0, EventKind::StepBegin, serde_json::json!({})));
+            v.push(ev.event(
+                0,
+                EventKind::StepEnd,
+                serde_json::json!({"outcome": "pass"}),
+            ));
+        }
+        ev.clear_step();
+        v.push(ev.event(
+            0,
+            EventKind::RunFinished,
+            serde_json::json!({"final_state": "Done"}),
+        ));
+        let s = summarise(&v);
+        assert_eq!(s.verdict, RunVerdict::Pass);
+        assert!(s.is_pass());
+    }
+
+    #[test]
+    fn an_operator_stop_is_never_a_measure_only_pass() {
+        // Everything that ran passed, but the run did not complete: the gate
+        // stopped a step before it ran. That is not a pass.
+        let mut ev = EventBuilder::new("R-STOP", "A1");
+        let events = vec![
+            ev.event(0, EventKind::RunStarted, serde_json::json!({})),
+            ev.event(0, EventKind::StepBegin, serde_json::json!({})),
+            ev.event(
+                0,
+                EventKind::StepEnd,
+                serde_json::json!({"outcome": "pass"}),
+            ),
+            ev.event(
+                0,
+                EventKind::StepEnd,
+                serde_json::json!({"outcome": "not_run", "reason": "operator stopped"}),
+            ),
+            ev.event(
+                0,
+                EventKind::RunFinished,
+                serde_json::json!({"final_state": "Hold"}),
+            ),
+        ];
+        let s = summarise(&events);
+        assert_eq!(s.verdict, RunVerdict::Incomplete);
     }
 }

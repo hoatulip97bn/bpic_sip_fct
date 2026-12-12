@@ -34,10 +34,12 @@ pub const R1_CAPABILITIES: &[&str] = &[
 pub const R1_RULES: &[&str] = &["station_profile.expected_fixture", "calibration.required"];
 
 /// Measure functions the R1 backends implement (flow lint allow-list for
-/// `op: measure` items). Compared case-insensitively, as the vendor does.
-/// Empty until the SIM backend speaks the CYG function vocabulary — until then
-/// lint refuses every measure function, which is the honest answer.
-pub const R1_FUNCTIONS: &[&str] = &[];
+/// `op: measure` items), spelled as the CYG plans spell them and compared
+/// case-insensitively, as the vendor does. The rest of the vendor's FUNCTION
+/// vocabulary (MCU.SendCmd, bpicSip.*, SFC.*, …) is refused by lint until a
+/// backend scripts it — this list is the statement of what the build can do,
+/// never what a recipe may wish for.
+pub const R1_FUNCTIONS: &[&str] = &["MCU.selfcheck", "MCU.GetInfo", "fixture.delay"];
 
 /// Map CLI scenario names to sim scenarios.
 pub fn scenario_from(name: &str) -> Result<bpic_sim::Scenario, String> {

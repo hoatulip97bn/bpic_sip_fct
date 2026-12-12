@@ -47,6 +47,22 @@ impl SimPort {
                 b"CAL_STATUS\r\n".to_vec(),
                 b"ok\r\nCAL:20260820\r\nCALSN:SIM-FIX-0001\r\n_done".to_vec(),
             ),
+            // The CYG measure vocabulary (plan execution audit): the wire
+            // commands the vendor's Lua drivers send for the Fixture_info
+            // family. Scripted here so a measure item runs offline exactly
+            // where the vendor's `_MCU.*` drivers would run on the bench.
+            (
+                b"tt_selfcheck_pwr-vol_1\r\n".to_vec(),
+                b"ok\r\nSELFTEST-PASS\r\n_done".to_vec(),
+            ),
+            (
+                b"MCUCB_SN\r\n".to_vec(),
+                b"ok\r\nSN:SIM-MCU-0001\r\n_done".to_vec(),
+            ),
+            (
+                b"MCU_Version\r\n".to_vec(),
+                b"ok\r\nVER:SIM_MCU_20260923\r\n_done".to_vec(),
+            ),
         ];
         Self {
             script,
@@ -159,6 +175,63 @@ impl SimCygSession {
             .ok_or("sim: no completion (scenario shapes frame)")?;
         Ok(resp.body_str().to_string())
     }
+
+    /// MCU self-check, with the vendor's own judgement: `instrument/MCU.lua`
+    /// `_MCU.selfcheck` sends `tt_selfcheck_pwr-vol_1` and returns 0 when the
+    /// reply is empty or contains "error", 1 otherwise. The station never
+    /// invents a self-check result — it reports what the device answered.
+    pub fn self_check(&mut self) -> Result<ScriptedValue> {
+        let resp = self.exchange(b"tt_selfcheck_pwr-vol_1\r\n")?;
+        let body = resp
+            .into_iter()
+            .next()
+            .ok_or("sim: no completion (scenario shapes frame)")?;
+        let text = body.body_str().to_string();
+        let verdict = if text.trim().is_empty() || text.to_ascii_lowercase().contains("error") {
+            "0"
+        } else {
+            "1"
+        };
+        Ok(ScriptedValue {
+            value: verdict.to_string(),
+            raw: text,
+        })
+    }
+
+    /// One MCU info field, as the vendor's `_MCU.GetInfo` reads it. The SIM
+    /// scripts the fields the BPIC plans ask for; anything else is refused
+    /// rather than answered with a guess.
+    pub fn mcu_info(&mut self, field: &str) -> Result<ScriptedValue> {
+        let req: &[u8] = match field {
+            "MCUCB_SN" => b"MCUCB_SN\r\n",
+            "MCU_Version" => b"MCU_Version\r\n",
+            other => {
+                return Err(format!("sim: MCU info field '{other}' is not scripted").into())
+            }
+        };
+        let resp = self.exchange(req)?;
+        let body = resp
+            .into_iter()
+            .next()
+            .ok_or("sim: no completion (scenario shapes frame)")?;
+        let text = body.body_str().to_string();
+        // The reply carries `KEY:value` lines; the value is what the plan judges.
+        let value = text
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_string())
+            .find(|v| !v.is_empty())
+            .ok_or_else(|| format!("sim: MCU info reply for '{field}' carries no value"))?;
+        Ok(ScriptedValue { value, raw: text })
+    }
+}
+
+/// What a scripted measure call returned: the value the station acts on, and
+/// the raw reply body the journal shows the operator.
+#[derive(Debug, Clone)]
+pub struct ScriptedValue {
+    pub value: String,
+    pub raw: String,
 }
 
 impl IdentitySource for SimCygSession {
@@ -259,5 +332,34 @@ mod tests {
         let mut s = SimCygSession::new(Scenario::Ok);
         let c = s.chip_identity().unwrap();
         assert_eq!(c.part, "339M00624");
+    }
+
+    #[test]
+    fn the_scripted_self_check_carries_the_vendors_verdict() {
+        let mut s = SimCygSession::new(Scenario::Ok);
+        let r = s.self_check().unwrap();
+        assert_eq!(r.value, "1");
+        assert!(!r.raw.is_empty());
+        assert_eq!(s.port.written[0], b"tt_selfcheck_pwr-vol_1\r\n");
+    }
+
+    #[test]
+    fn mcu_info_fields_are_scripted_and_unknown_ones_are_refused() {
+        let mut s = SimCygSession::new(Scenario::Ok);
+        assert_eq!(s.mcu_info("MCUCB_SN").unwrap().value, "SIM-MCU-0001");
+        assert_eq!(
+            s.mcu_info("MCU_Version").unwrap().value,
+            "SIM_MCU_20260923"
+        );
+        // An unscripted field is refused, never answered with a guess.
+        assert!(s.mcu_info("NOPE").is_err());
+    }
+
+    #[test]
+    fn a_shaped_scenario_leaves_the_self_check_unanswered() {
+        // MissingSuffix: the frame never completes, so there is no verdict —
+        // the station must not report a self-check result it never received.
+        let mut s = SimCygSession::new(Scenario::MissingSuffix);
+        assert!(s.self_check().is_err());
     }
 }

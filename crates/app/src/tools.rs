@@ -71,6 +71,7 @@ pub fn doctor(profile: &str) -> Report {
             "mode            : offline (R1 slice; live I/O is limited to the `uart-test` engineering probe)".to_string(),
             format!("adapter profile : {profile}"),
             format!("known caps      : {:?}", crate::R1_CAPABILITIES),
+            format!("known functions : {:?}", crate::R1_FUNCTIONS),
             "journal support : jsonl append + replay + dedupe".to_string(),
             "NOTE: calibration/signature/topology checks require the".to_string(),
             "      signed station manifest (R0 input) — not yet present.".to_string(),
@@ -90,7 +91,8 @@ pub fn capabilities() -> String {
         "transmit": false,
         "adapters": ["cyg", "tt"],
         "capabilities": crate::R1_CAPABILITIES,
-        "scenarios": ["ok", "missing-suffix", "wrong-fixture", "partial-frame"],
+        "functions": crate::R1_FUNCTIONS,
+        "scenarios": ["ok", "missing-suffix", "wrong-fixture", "partial-frame", "uncalibrated"],
         "event_schema_version": bpic_domain::SCHEMA_VERSION,
         "manifest_schema_version": durable::RUNTIME_MANIFEST_SCHEMA,
         "trace_budgets": {
@@ -430,6 +432,13 @@ mod tests {
             caps["capabilities"].as_array().unwrap().len(),
             crate::R1_CAPABILITIES.len()
         );
+        // The measure-function list is published too: an agent branching on
+        // it must see exactly what the build scripts, nothing more.
+        assert_eq!(
+            caps["functions"].as_array().unwrap().len(),
+            crate::R1_FUNCTIONS.len()
+        );
+        assert!(d.text().contains("MCU.selfcheck"));
     }
 
     #[test]

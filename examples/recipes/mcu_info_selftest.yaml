@@ -1,0 +1,58 @@
+# MCU info + SELF_TEST — the simplest plan that exercises the CYG measure
+# semantics end to end. Mirrors the Fixture_info rows of the vendor's newest
+# plan (BPIC_P1_FCT_CYG_TP1V08__0923V1.csv): SELF_TEST, MCU_SN, MCUFW_Ver,
+# with the vendor's own limits, timeouts and error codes.
+#
+#   lint:  bpic lint examples/recipes/mcu_info_selftest.yaml
+#   run:   bpic run --recipe examples/recipes/mcu_info_selftest.yaml --mode sim
+#
+# The measure step is the CYG plan row, field for field: FUNCTION with its
+# PARAM1, LOW/HIGH judged as the vendor judges them (equal bounds = exact
+# match), TIMEOUT in milliseconds, SBINCODE/ERRORCODE carried into the journal
+# and the fail summary. Nothing here is invented: the values trace to the
+# vendor plan and to instrument/MCU.lua's _MCU.selfcheck / _MCU.GetInfo.
+recipes:
+  - id: bpic.mcu_info_selftest
+    version: "1V00"
+    steps:
+      # Vendor row SELF_TEST: MCU.selfcheck, LOW=1 HIGH=1, TIMEOUT=5000,
+      # ERRORCODE=101. The vendor's Lua returns 0 on an empty or "error"
+      # reply and 1 otherwise — the station reports the device's verdict.
+      - op: measure
+        tid: SELF_TEST
+        group: Fixture_info
+        function: MCU.selfcheck
+        low: "1"
+        high: "1"
+        timeout_ms: 5000
+        sbin: "101"
+        errorcode: "101"
+        visible: true
+        description: MCU self-check (power/voltage)
+
+      # Vendor row MCU_SN: MCU.GetInfo MCUCB_SN, ERRORCODE=104. The serial is
+      # captured for later rows, exactly as the vendor's returned_val does.
+      - op: measure
+        tid: MCU_SN
+        group: Fixture_info
+        function: MCU.GetInfo
+        param1: MCUCB_SN
+        capture: mcu_sn
+        sbin: "104"
+        errorcode: "104"
+        visible: true
+        description: MCU control-board serial
+
+      # Vendor row MCUFW_Ver: MCU.GetInfo MCU_Version, ERRORCODE=106.
+      - op: measure
+        tid: MCUFW_Ver
+        group: Fixture_info
+        function: MCU.GetInfo
+        param1: MCU_Version
+        capture: mcu_fw_ver
+        sbin: "106"
+        errorcode: "106"
+        visible: true
+        description: MCU firmware version
+
+    evidence: [site]

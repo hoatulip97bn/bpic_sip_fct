@@ -1001,6 +1001,73 @@ impl<'a> StepBackend for SimBackend<'a> {
             Ok(StepOutcome::Fail(detail))
         }
     }
+
+    fn measure(
+        &mut self,
+        _step: &PlanStep,
+        call: &MeasureCall,
+        sink: &mut EventSink,
+    ) -> Result<StepOutcome> {
+        // Journal the call as the operator would see it: what was asked, what
+        // came back, and only then what it measured — the order the identity
+        // exchange already uses.
+        sink.emit(
+            0,
+            EventKind::CommandTx,
+            serde_json::json!({
+                "cmd": call.function,
+                "param1": call.param1,
+                "timeout_ms": call.timeout_ms,
+            }),
+        )?;
+        // Function names are matched case-insensitively: the vendor lowercases
+        // the FUNCTION column before dispatch (sequence.py::TestItem), so a
+        // plan that runs on CYG runs here whatever its casing.
+        let scripted: Result<(String, String)> =
+            match call.function.to_ascii_lowercase().as_str() {
+                "mcu.selfcheck" => self.session.self_check().map(|r| (r.value, r.raw)),
+                "mcu.getinfo" => match call.param1.as_deref() {
+                    Some(field) => self.session.mcu_info(field).map(|r| (r.value, r.raw)),
+                    None => {
+                        Err("sim: MCU.GetInfo needs the info field as param1".into())
+                    }
+                },
+                // A delay measures nothing: the journal records the wait, not a
+                // value. (The vendor's own timeout auto-derive for `delay`
+                // lives in the recipe compiler.)
+                "fixture.delay" => return Ok(StepOutcome::Pass),
+                // Not scripted by this build: refuse in the journal, never
+                // answer with a guess.
+                other => {
+                    return Ok(StepOutcome::Refused(format!(
+                        "function '{other}' is not scripted by this build"
+                    )))
+                }
+            };
+        match scripted {
+            Ok((value, raw)) => {
+                sink.emit(
+                    0,
+                    EventKind::CommandRx,
+                    serde_json::json!({"raw": raw}),
+                )?;
+                sink.emit(
+                    0,
+                    EventKind::Measurement,
+                    serde_json::json!({"key": call.function, "value": value}),
+                )?;
+                Ok(StepOutcome::Pass)
+            }
+            Err(e) => {
+                sink.emit(
+                    0,
+                    EventKind::ErrorRaised,
+                    serde_json::json!({"error": e.to_string()}),
+                )?;
+                Ok(StepOutcome::Refused(e.to_string()))
+            }
+        }
+    }
 }
 
 /// Pull the calibration date out of a fixture's status reply, or `None`.
@@ -1581,12 +1648,11 @@ recipes:
     }
 
     #[test]
-    fn a_backend_that_cannot_measure_says_so_rather_than_passing() {
-        // The SIM backend speaks the identity capabilities today; a measure
-        // function it does not implement must be refused in the journal, not
-        // waved through. (The CYG function vocabulary lands with the SIM
-        // backend's measure implementation.)
-        let plan = plan_from(MEASURE_PLAN_YAML);
+    fn an_unscripted_function_is_refused_rather_than_answered_with_a_guess() {
+        // MCU.SendCmd is in the vendor's vocabulary but not scripted by this
+        // build: the journal must say so, and the run must not pass.
+        let yaml = MEASURE_PLAN_YAML.replace("function: MCU.selfcheck", "function: MCU.SendCmd");
+        let plan = plan_from(&yaml);
         let mut sink = EventSink::new("R1", "A1");
         let mut backend = SimBackend {
             session: bpic_sim::SimCygSession::new(Scenario::Ok),
@@ -1596,12 +1662,46 @@ recipes:
         assert!(!result.all_passed());
         assert_eq!(result.outcomes[0].1.tag(), "refused");
         assert!(
-            result.outcomes[0].1.reason().unwrap().contains("not implemented"),
+            result.outcomes[0].1.reason().unwrap().contains("not scripted"),
             "{:?}",
             result.outcomes[0].1.reason()
         );
         // And it is a refusal, not a DUT failure: the summary stays empty.
         assert!(result.fail_items.is_empty());
         assert_eq!(result.summary(), "");
+    }
+
+    /// The shipped template, compiled and run exactly as the station runs it.
+    /// The test is the template: if the file drifts from what the SIM backend
+    /// can do, this fails before an operator ever sees it.
+    const TEMPLATE: &str = include_str!("../../../examples/recipes/mcu_info_selftest.yaml");
+
+    #[test]
+    fn the_shipped_template_runs_end_to_end_on_the_sim_backend() {
+        let plan = plan_from(TEMPLATE);
+        let mut sink = EventSink::new("R1", "A1");
+        let mut backend = SimBackend {
+            session: bpic_sim::SimCygSession::new(Scenario::Ok),
+            expected_sn: Some("SIM-FIX-0001"),
+        };
+        let result = execute(&plan, &mut backend, &mut sink, None).unwrap();
+        assert!(result.all_passed(), "{:?}", result.first_failure());
+        // SELF_TEST judged 1..1, the two info reads captured their values.
+        let ends: Vec<_> = sink
+            .events()
+            .iter()
+            .filter(|e| e.kind_tag() == "step_end")
+            .collect();
+        assert_eq!(ends.len(), 3);
+        assert_eq!(ends[0].payload["value"], "1");
+        assert_eq!(ends[1].payload["value"], "SIM-MCU-0001");
+        assert_eq!(ends[2].payload["value"], "SIM_MCU_20260923");
+        // The lint allow-list and the backend agree on the template's functions.
+        let diags = bpic_flow::lint(
+            &bpic_flow::compile_yaml(TEMPLATE).unwrap().into_iter().next().unwrap(),
+            crate::R1_CAPABILITIES,
+            crate::R1_FUNCTIONS,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 }
