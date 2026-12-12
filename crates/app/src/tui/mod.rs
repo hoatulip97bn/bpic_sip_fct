@@ -13,6 +13,7 @@
 
 mod draw;
 mod state;
+mod theme;
 
 use std::io::Write;
 use std::time::Duration;

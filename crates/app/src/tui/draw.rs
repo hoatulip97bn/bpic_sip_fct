@@ -1,7 +1,11 @@
 //! Drawing: one function per pane, all of them pure over [`App`].
 //!
 //! Colour is never the only signal — every state also carries its word
-//! (`RUNNING`, `DONE`, `FAULT`, ...), the same rule `bpic-ui` holds itself to.
+//! (`RUNNING`, `DONE`, `FAULT`, ...) and, where a narrow-class symbol exists,
+//! that symbol beside it (`◉ ONLINE`, `✗ FAULT`). No colour literal lives in
+//! this file: every style comes from [`super::theme::Theme`], the semantic
+//! token layer (skill: visual-patterns → semantic tokens), so `NO_COLOR`
+//! degrades the whole console to words, weight and symbols at once.
 //!
 //! Layout rules (skill: responsive design): panes fold away below their
 //! minimum instead of shrinking; the dashboard keeps its load-bearing columns
@@ -10,13 +14,14 @@
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style, Stylize},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
+    widgets::{Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap, Borders},
     Frame,
 };
 
 use super::state::{self, App, Phase, View};
+use super::theme::{icon, Theme};
 use crate::{ModeAvailability, StationMode};
 
 pub fn frame(app: &mut App, f: &mut Frame) {
@@ -27,7 +32,7 @@ pub fn frame(app: &mut App, f: &mut Frame) {
 
     let size = f.area();
     if size.width < state::MIN_WIDTH || size.height < state::MIN_HEIGHT {
-        draw_too_small(f, size);
+        draw_too_small(&app.theme, f, size);
         return;
     }
 
@@ -54,7 +59,7 @@ pub fn frame(app: &mut App, f: &mut Frame) {
     if app.login_open {
         draw_login_overlay(app, f, size);
     } else if app.help {
-        draw_help(f);
+        draw_help(&app.theme, f);
     } else if app.mode_open {
         draw_mode_picker(app, f, size);
     } else if app.health_open {
@@ -96,15 +101,21 @@ const TAB_LABELS: [&str; 6] = ["SITES", "EVENTS", "UART", "RESULT", "RECIPE", "M
 
 fn draw_tabs(app: &mut App, f: &mut Frame, area: Rect) {
     app.hit.tabs_y = area.y;
+    let t = &app.theme;
     let mut spans: Vec<Span> = Vec::new();
     let mut x = area.x;
     for (i, v) in View::ALL.iter().enumerate() {
-        let label = format!("{}:{} ", i + 1, TAB_LABELS[i]);
-        let style = if *v == app.view {
-            Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+        let active = *v == app.view;
+        // The active tab's marker sits exactly where an inactive tab carries
+        // its leading space, so switching panes never shifts the strip — and
+        // marker + bold survive `NO_COLOR`, which a background block does not
+        // (skill: a focus cue must survive monochrome).
+        let label = if active {
+            format!("{}{}:{} ", icon::ACTIVE, i + 1, TAB_LABELS[i])
         } else {
-            Style::default().fg(Color::Cyan)
+            format!(" {}:{} ", i + 1, TAB_LABELS[i])
         };
+        let style = if active { t.accent() } else { t.muted() };
         let span = Span::styled(label, style);
         let w = span.width() as u16;
         app.hit.tabs.push((x, x + w, *v));
@@ -114,19 +125,28 @@ fn draw_tabs(app: &mut App, f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn phase_style(p: Phase) -> Style {
+/// The narrow-class symbol that accompanies each phase — beside its word,
+/// never instead of it (skill: pair colour with a symbol; width-safe set).
+fn phase_icon(p: Phase) -> &'static str {
     match p {
-        Phase::Idle => Style::default().fg(Color::DarkGray),
-        Phase::Running => Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-        Phase::Done => Style::default().fg(Color::Green),
-        Phase::Fault => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        Phase::Idle => icon::IDLE,
+        Phase::Running => icon::ACTIVE,
+        Phase::Done => icon::OK,
+        Phase::Fault => icon::FAULT,
+        Phase::Aborted => icon::ABORTED,
+    }
+}
+
+fn phase_style(p: Phase, t: &Theme) -> Style {
+    match p {
+        Phase::Idle => t.idle(),
+        // Running is the one "act in progress" state: warning colour, bold.
+        Phase::Running => t.warn(),
+        Phase::Done => t.ok(),
+        Phase::Fault => t.err(),
         // Aborted is an operator action, not a danger and not a success: it
         // gets its own colour so it never reads as either.
-        Phase::Aborted => Style::default()
-            .fg(Color::Magenta)
-            .add_modifier(Modifier::BOLD),
+        Phase::Aborted => t.special(),
     }
 }
 
@@ -140,11 +160,12 @@ fn phase_style(p: Phase) -> Style {
 /// whether any site faulted; `handler` is SIM because the handler is
 /// simulated; `mes` is absent because SIM ships no MES client.
 fn draw_header(app: &App, f: &mut Frame, area: Rect) {
+    let t = &app.theme;
     let faulted = app.sites.iter().any(|s| s.phase == Phase::Fault);
-    let (safety, safety_color) = if faulted {
-        ("FAULT", Color::Red)
+    let (safety, safety_style) = if faulted {
+        (format!("{} FAULT", icon::FAULT), t.err())
     } else {
-        ("OK", Color::Green)
+        (format!("{} OK", icon::OK), t.ok())
     };
     let online = app.mcu_rows.iter().filter(|r| r.state == "ONLINE").count();
     let mcu_part = if app.mcu_rows.is_empty() {
@@ -160,25 +181,22 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
         None => String::from("  ·  user:—"),
     };
     let top = Line::from(vec![
-        Span::styled(
-            " BPIC ",
-            Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
-        ),
+        // The identity is bold accent text, not a background block: one heavy
+        // block on the screen is enough (the mode badge below), and blocks die
+        // under `NO_COLOR` while weight and words do not.
+        Span::styled("BPIC", t.accent()),
         // The mode badge is the station's active mode — always visible, so
         // "what mode am I in?" never needs a manual (and `M` answers "how do
         // I change it?"). Text first: colour is never the only signal.
         Span::styled(
             format!(" {} ", app.mode.badge()),
-            Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+            t.block(),
         ),
-        Span::raw("  safety:"),
-        Span::styled(
-            safety,
-            Style::default().fg(safety_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  handler:SIM  mes:—"),
-        Span::styled(mcu_part, Style::default().fg(Color::DarkGray)),
-        Span::styled(user_part, Style::default().fg(Color::DarkGray)),
+        Span::styled("  safety:", t.muted()),
+        Span::styled(safety, safety_style),
+        Span::styled("  handler:SIM  mes:—", t.muted()),
+        Span::styled(mcu_part, t.muted()),
+        Span::styled(user_part, t.muted()),
     ]);
     let recipe_id = app.recipe.as_ref().map(|r| r.id.as_str()).unwrap_or("—");
     let bottom = Line::from(Span::styled(
@@ -192,7 +210,7 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
             app.scenario_name,
             recipe_id
         ),
-        Style::default().fg(Color::DarkGray),
+        t.muted(),
     ));
     f.render_widget(Paragraph::new(vec![top, bottom]), area);
 }
@@ -219,10 +237,13 @@ const SITE_COLS: &[(&str, u16, u8)] = &[
 
 /// One cell of a site row, by column index into [`SITE_COLS`]. Every value is
 /// a recorded fact or an honest `—`; nothing is invented to fill a column.
-fn site_cell(s: &state::SiteState, ci: usize) -> Cell<'_> {
+fn site_cell<'a>(s: &'a state::SiteState, ci: usize, t: &'a Theme) -> Cell<'a> {
     match ci {
         0 => Cell::from(format!("{}", s.site)),
-        1 => Cell::from(Span::styled(s.state_text.clone(), phase_style(s.phase))),
+        1 => Cell::from(Span::styled(
+            format!("{} {}", phase_icon(s.phase), s.state_text),
+            phase_style(s.phase, t),
+        )),
         2 => Cell::from(s.current_step.clone().unwrap_or_else(|| "—".into())),
         3 => Cell::from(match s.elapsed_ms() {
             Some(ms) => format!("{:.1}s", ms as f64 / 1000.0),
@@ -239,7 +260,7 @@ fn site_cell(s: &state::SiteState, ci: usize) -> Cell<'_> {
             (Some(h), Some(b)) => format!("{h}/{b}"),
             _ => "—".into(),
         }),
-        9 => Cell::from(Span::styled(s.phase.label(), phase_style(s.phase))),
+        9 => Cell::from(Span::styled(s.phase.label(), phase_style(s.phase, t))),
         10 => Cell::from(format!("{}", s.events.len())),
         11 => Cell::from(ellipsize(s.reason.as_deref().unwrap_or(""), 19)),
         _ => Cell::from(""),
@@ -266,6 +287,7 @@ fn fit_columns(table_width: u16) -> Vec<usize> {
 }
 
 fn draw_dashboard(app: &mut App, f: &mut Frame, area: Rect) {
+    let t = &app.theme;
     let w = area.width;
     let show_detail = w >= state::DETAIL_FOLD_WIDTH;
 
@@ -291,13 +313,13 @@ fn draw_dashboard(app: &mut App, f: &mut Frame, area: Rect) {
         constraints.push(Constraint::Length(cw));
         header_cells.push(Cell::from(h));
     }
-    let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::REVERSED));
+    let header = Row::new(header_cells).style(t.selection());
 
     let rows: Vec<Row> = visible
         .iter()
         .map(|&si| {
             let s = &app.sites[si];
-            Row::new(shown.iter().map(|&ci| site_cell(s, ci)).collect::<Vec<_>>())
+            Row::new(shown.iter().map(|&ci| site_cell(s, ci, t)).collect::<Vec<_>>())
         })
         .collect();
 
@@ -313,8 +335,8 @@ fn draw_dashboard(app: &mut App, f: &mut Frame, area: Rect) {
     };
     let table = Table::new(rows, constraints)
         .header(header)
-        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-        .block(Block::default().title(title).borders(Borders::ALL));
+        .row_highlight_style(t.selection())
+        .block(t.pane_block().title(title).borders(Borders::ALL));
 
     // Record where each *visible* row landed — mapped back to its site index —
     // but only while the table is unobstructed: a click behind the help modal,
@@ -337,7 +359,7 @@ fn draw_dashboard(app: &mut App, f: &mut Frame, area: Rect) {
     if let Some(da) = detail_area {
         f.render_widget(
             Paragraph::new(site_detail_lines(app)).block(
-                Block::default()
+                t.pane_block()
                     .title(" site detail ")
                     .borders(Borders::ALL),
             ),
@@ -352,6 +374,7 @@ fn draw_dashboard(app: &mut App, f: &mut Frame, area: Rect) {
 /// never show different facts. This is also where a column folded away by
 /// width is recovered: every `SITE_COLS` value lives here.
 fn site_detail_lines(app: &App) -> Vec<Line<'static>> {
+    let t = &app.theme;
     let s = app.site();
     let verdict = s
         .summary
@@ -365,7 +388,7 @@ fn site_detail_lines(app: &App) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
             format!(" site {} ", s.site),
-            Style::default().fg(Color::Cyan).bold(),
+            t.accent(),
         )),
         Line::from(format!("phase     : {}", s.phase.label())),
         Line::from(format!("state     : {}", s.state_text)),
@@ -402,7 +425,7 @@ fn site_detail_lines(app: &App) -> Vec<Line<'static>> {
     if let Some(r) = &s.reason {
         lines.push(Line::from(Span::styled(
             format!("reason    : {r}"),
-            Style::default().fg(Color::Red),
+            t.err(),
         )));
     }
     lines.push(Line::from(""));
@@ -419,9 +442,9 @@ fn draw_detail_overlay(app: &App, f: &mut Frame, area: Rect) {
     f.render_widget(Clear, rect);
     f.render_widget(
         Paragraph::new(lines).block(
-            Block::default()
-                .title(" site detail — Enter/Esc close ")
-                .borders(Borders::ALL),
+            app.theme
+                .modal_block()
+                .title(" site detail — Enter/Esc close "),
         ),
         rect,
     );
@@ -438,6 +461,7 @@ fn event_lines(app: &App) -> Vec<String> {
 /// storage, MCU, profile — every line derived from a recorded fact, nothing
 /// asserted and nothing actuating.
 fn health_lines(app: &App) -> Vec<Line<'static>> {
+    let t = &app.theme;
     let faulted = app.sites.iter().any(|s| s.phase == Phase::Fault);
     let online = app.mcu_rows.iter().filter(|r| r.state == "ONLINE").count();
     let journal = app
@@ -446,22 +470,27 @@ fn health_lines(app: &App) -> Vec<Line<'static>> {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "— (no run yet)".into());
     vec![
-        Line::from(Span::styled(" station health ", Style::default().bold())),
+        Line::from(Span::styled(" station health ", t.accent())),
         Line::from(""),
         Line::from(" mode     : SIM — production modes are unwired (plan §4)"),
         Line::from(vec![
             Span::raw(" safety   : "),
             Span::styled(
-                if faulted { "FAULT" } else { "OK" },
-                Style::default()
-                    .fg(if faulted { Color::Red } else { Color::Green })
-                    .add_modifier(Modifier::BOLD),
+                if faulted {
+                    format!("{} FAULT", icon::FAULT)
+                } else {
+                    format!("{} OK", icon::OK)
+                },
+                if faulted { t.err() } else { t.ok() },
             ),
-            Span::raw(if faulted {
-                " — a site faulted; safedown engaged"
-            } else {
-                " — no site faulted"
-            }),
+            Span::styled(
+                if faulted {
+                    " — a site faulted; safedown engaged"
+                } else {
+                    " — no site faulted"
+                },
+                t.muted(),
+            ),
         ]),
         Line::from(" handler  : SIM — simulated, no physical handler attached"),
         Line::from(" mes      : — not connected in SIM"),
@@ -476,14 +505,13 @@ fn health_lines(app: &App) -> Vec<Line<'static>> {
         )),
         Line::from(format!(" profile  : {}", app.profile)),
         Line::from(format!(" run      : {}", app.run_id)),
-        Line::from(""),
         Line::from(Span::styled(
             " every value above is derived from recorded facts; nothing here",
-            Style::default().fg(Color::DarkGray),
+            t.muted(),
         )),
         Line::from(Span::styled(
             " is asserted, and nothing here actuates hardware.",
-            Style::default().fg(Color::DarkGray),
+            t.muted(),
         )),
     ]
 }
@@ -534,10 +562,9 @@ fn draw_health_overlay(app: &App, f: &mut Frame, area: Rect) {
     f.render_widget(Clear, rect);
     f.render_widget(
         Paragraph::new(lines).block(
-            Block::default()
-                .title(" station health — F2/Esc close ")
-                .borders(Borders::ALL)
-                .style(Style::default().bg(Color::Black)),
+            app.theme
+                .modal_block()
+                .title(" station health — F2/Esc close "),
         ),
         rect,
     );
@@ -567,8 +594,11 @@ fn draw_trace_overlay(app: &App, f: &mut Frame, area: Rect) {
         String::from(" engineering trace — Esc close ")
     };
     f.render_widget(
-        Paragraph::new(window)
-            .block(Block::default().title(title).borders(Borders::ALL)),
+        Paragraph::new(window).block(
+            app.theme
+                .modal_block()
+                .title(title),
+        ),
         rect,
     );
 }
@@ -580,25 +610,23 @@ fn draw_trace_overlay(app: &App, f: &mut Frame, area: Rect) {
 /// The sign-in overlay (`L`). The password renders as one `*` per character —
 /// what was typed never appears on screen, and the store keeps only hashes.
 fn draw_login_overlay(app: &App, f: &mut Frame, area: Rect) {
+    let t = &app.theme;
     let focus = |on: bool| {
         if on {
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            t.accent()
         } else {
             Style::default()
         }
     };
     let mut body = vec![
-        Line::from(Span::styled(
-            "sign in — engineer views",
-            Style::default().bold(),
-        )),
+        Line::from(Span::styled("sign in — engineer views", t.accent())),
         Line::from(""),
         Line::from(vec![
-            Span::raw(" name      "),
+            Span::styled(" name      ", t.muted()),
             Span::styled(app.login_name.clone(), focus(!app.login_pw_focus)),
         ]),
         Line::from(vec![
-            Span::raw(" password  "),
+            Span::styled(" password  ", t.muted()),
             Span::styled(
                 "*".repeat(app.login_pw.chars().count()),
                 focus(app.login_pw_focus),
@@ -607,78 +635,64 @@ fn draw_login_overlay(app: &App, f: &mut Frame, area: Rect) {
         Line::from(""),
     ];
     if let Some(e) = &app.login_error {
-        body.push(Line::from(Span::styled(
-            format!(" {e}"),
-            Style::default().fg(Color::Red),
-        )));
+        body.push(Line::from(Span::styled(format!(" {e}"), t.err())));
     }
     body.push(Line::from(Span::styled(
         " accounts: bpic users add — Tab field · Enter sign in · Esc cancel",
-        Style::default().fg(Color::DarkGray),
+        t.muted(),
     )));
     let rect = centered(64, body.len() as u16 + 2, area);
     f.render_widget(Clear, rect);
     f.render_widget(
-        Paragraph::new(body).block(
-            Block::default()
-                .title(" sign in ")
-                .borders(Borders::ALL)
-                .style(Style::default().bg(Color::Black)),
-        ),
+        Paragraph::new(body).block(t.modal_block().title(" sign in ")),
         rect,
     );
 }
 
 fn draw_mode_picker(app: &App, f: &mut Frame, area: Rect) {
+    let t = &app.theme;
     let mut body = vec![
         Line::from(Span::styled(
             format!("station mode — current: {}", app.mode.badge()),
-            Style::default().bold(),
+            t.accent(),
         )),
         Line::from(""),
     ];
     for (i, m) in StationMode::ALL.iter().enumerate() {
         let selected = i == app.mode_selected;
-        let marker = if selected { ">" } else { " " };
-        let name_style = if selected {
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        // The candidate marker is the same narrow-class symbol the tab strip
+        // uses — one symbol vocabulary for "this is the active thing".
+        let (marker, marker_style) = if selected {
+            (icon::ACTIVE, t.accent())
         } else {
-            Style::default()
+            (" ", t.muted())
         };
+        let name_style = if selected { t.accent() } else { Style::default() };
         let (avail, avail_style, reason) = match m.availability() {
-            ModeAvailability::Served => (
-                "served",
-                Style::default().fg(Color::Green),
-                String::new(),
-            ),
+            ModeAvailability::Served => ("served", t.ok(), String::new()),
             ModeAvailability::Refused(r) => (
                 "refused",
-                Style::default().fg(Color::Yellow),
+                t.warn(),
                 format!(" — {r}"),
             ),
         };
         let current = if *m == app.mode { "  (current)" } else { "" };
         body.push(Line::from(vec![
-            Span::styled(format!(" {marker} "), Style::default().fg(Color::Cyan)),
+            Span::styled(format!(" {marker} "), marker_style),
             Span::styled(format!("{:<12}", m.badge()), name_style),
             Span::styled(format!("{avail}{current}"), avail_style),
-            Span::styled(reason, Style::default().fg(Color::DarkGray)),
+            Span::styled(reason, t.muted()),
         ]));
     }
     body.push(Line::from(""));
     body.push(Line::from(Span::styled(
         " j/k select · Enter apply · M/Esc close",
-        Style::default().fg(Color::DarkGray),
+        t.muted(),
     )));
     let rect = centered(78, body.len() as u16 + 2, area);
     f.render_widget(Clear, rect);
     f.render_widget(
-        Paragraph::new(body).block(
-            Block::default()
-                .title(" mode ")
-                .borders(Borders::ALL)
-                .style(Style::default().bg(Color::Black)),
-        ),
+        Paragraph::new(body).block(t.modal_block().title(" mode ")),
         rect,
     );
 }
@@ -709,15 +723,16 @@ fn result_lines(app: &App) -> Vec<String> {
 }
 
 fn draw_list(app: &mut App, f: &mut Frame, area: Rect, lines: Vec<String>) {
+    let t = &app.theme;
     let sel = visual_range(app);
     let items: Vec<ListItem> = lines
         .iter()
         .enumerate()
         .map(|(i, l)| {
             let mut style = if l.contains("FAULT") || l.contains("!!") || l.contains("fail") {
-                Style::default().fg(Color::Red)
+                t.err()
             } else if l.contains("pass") || l.contains("done") {
-                Style::default().fg(Color::Green)
+                t.ok()
             } else {
                 Style::default()
             };
@@ -770,8 +785,10 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect, lines: Vec<String>) {
     state.select(Some(start.min(total.saturating_sub(1))));
     f.render_stateful_widget(
         List::new(items)
-            .block(Block::default().title(title).borders(Borders::ALL))
-            .highlight_style(Style::default().bg(Color::DarkGray)),
+            .block(t.pane_block().title(title).borders(Borders::ALL))
+            // Reverse video — the canonical current-row signal, the same one
+            // the dashboard table and visual mode use (skill: typography).
+            .highlight_style(t.selection()),
         area,
         &mut state,
     );
@@ -785,6 +802,7 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect, lines: Vec<String>) {
 /// Column ladder: EVIDENCE folds below 90 columns, LAST ONLINE below 72 —
 /// LABEL/PORT/STATE are the load-bearing columns.
 fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
+    let t = &app.theme;
     let w = area.width;
     let show_age = w >= state::MCU_AGE_FOLD_WIDTH;
     let show_evidence = w >= state::MCU_EVIDENCE_FOLD_WIDTH;
@@ -811,17 +829,22 @@ fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
         constraints.push(Constraint::Min(20));
         header_cells.push(Cell::from("EVIDENCE"));
     }
-    let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::REVERSED));
+    let header = Row::new(header_cells).style(t.selection());
 
     let rows: Vec<Row> = app
         .mcu_rows
         .iter()
         .map(|m| {
-            let style = match m.state.as_str() {
-                "ONLINE" => Style::default().fg(Color::Green).bold(),
-                "OFFLINE" => Style::default().fg(Color::Red),
-                "LINK ERROR" => Style::default().fg(Color::Yellow).bold(),
-                _ => Style::default().fg(Color::DarkGray),
+            // Symbol beside the word, never instead of it — and the word stays
+            // the signal under `NO_COLOR`.
+            let (style, glyph) = match m.state.as_str() {
+                "ONLINE" => (
+                    Style::default().fg(t.ok).add_modifier(Modifier::BOLD),
+                    icon::ONLINE,
+                ),
+                "OFFLINE" => (Style::default().fg(t.err), icon::OFFLINE),
+                "LINK ERROR" => (t.warn(), icon::WARN),
+                _ => (t.idle(), icon::UNKNOWN),
             };
             let age = match m.age_ms {
                 Some(ms) if ms < 60_000 => format!("{ms} ms ago"),
@@ -831,10 +854,10 @@ fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
             let mut cells = vec![
                 Cell::from(m.label.clone()),
                 Cell::from(m.port.clone()),
-                Cell::from(Span::styled(m.state.clone(), style)),
+                Cell::from(Span::styled(format!("{glyph} {}", m.state), style)),
             ];
             if show_age {
-                cells.push(Cell::from(age));
+                cells.push(Cell::from(Span::styled(age, t.muted())));
             }
             if show_evidence {
                 cells.push(Cell::from(ellipsize(&m.detail, 46)));
@@ -845,18 +868,18 @@ fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
 
     let table = Table::new(rows, constraints)
         .header(header)
-        .block(Block::default().title(title).borders(Borders::ALL));
+        .block(t.pane_block().title(title).borders(Borders::ALL));
 
     if app.mcu_rows.is_empty() {
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
                     format!(" {} ", app.mcu_note),
-                    Style::default().fg(Color::DarkGray),
+                    t.info(),
                 )),
                 Line::raw("(no MCU configured — edit mcu_devices.toml)"),
             ])
-            .block(Block::default().borders(Borders::ALL)),
+            .block(t.pane_block().borders(Borders::ALL)),
             area,
         );
     } else {
@@ -866,7 +889,7 @@ fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 format!(" {} ", app.mcu_note),
-                Style::default().fg(Color::DarkGray),
+                t.info(),
             ))),
             split[1],
         );
@@ -874,36 +897,37 @@ fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
 }
 
 fn draw_recipe(app: &App, f: &mut Frame, area: Rect) {
+    let t = &app.theme;
     let mut lines: Vec<Line> = Vec::new();
     match &app.recipe {
         Some(recipe) => {
             lines.push(Line::from(Span::styled(
                 format!(" recipe: {} ({} steps)", recipe.id, recipe.steps.len()),
-                Style::default().fg(Color::Cyan),
+                t.accent(),
             )));
             for (i, step) in recipe.steps.iter().enumerate() {
                 lines.push(Line::from(format!("  {i}. {}", step.name())));
             }
         }
-        None => lines.push(Line::from("(no recipe loaded — pass --recipe)")),
+        None => lines.push(Line::raw("(no recipe loaded — pass --recipe)")),
     }
     lines.push(Line::from(""));
     if app.lint_warnings.is_empty() {
         lines.push(Line::from(Span::styled(
-            "lint: no warnings",
-            Style::default().fg(Color::Green),
+            format!("{} lint: no warnings", icon::OK),
+            t.ok(),
         )));
     } else {
         for w in &app.lint_warnings {
             lines.push(Line::from(Span::styled(
-                format!("lint: {w}"),
-                Style::default().fg(Color::Yellow),
+                format!("{} lint: {w}", icon::WARN),
+                t.warn(),
             )));
         }
     }
     f.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::default()
+            t.pane_block()
                 .title(" recipe / lint ")
                 .borders(Borders::ALL),
         ),
@@ -923,22 +947,23 @@ fn draw_footer(app: &App, f: &mut Frame, area: Rect) {
 /// need FT1/RT1/RT2 lineage and uploads need an outbox — neither exists in
 /// SIM, so they read as absent, never as a misleading zero.
 fn yield_line(app: &App, width: u16) -> Line<'static> {
+    let t = &app.theme;
     let (pass, ran) = app.yield_stats();
-    let mut spans = vec![Span::styled(
-        format!(" tested {ran}"),
-        Style::default().fg(Color::Cyan),
-    )];
+    // The footer is furniture: labels recede, and the one number an operator
+    // scans (first-pass yield) carries weight instead of colour.
+    let mut spans = vec![Span::styled(format!(" tested {ran}"), t.muted())];
     if ran > 0 {
         let pct = pass as f64 / ran as f64 * 100.0;
-        spans.push(Span::raw(format!(
-            "  ·  first-pass {pass}/{ran} ({pct:.1}%)"
-        )));
+        spans.push(Span::styled(
+            format!("  ·  first-pass {pass}/{ran} ({pct:.1}%)"),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
     } else {
         spans.push(Span::raw("  ·  first-pass —"));
     }
     spans.push(Span::styled(
         "  ·  retest —  ·  final —  ·  uploads —",
-        Style::default().fg(Color::DarkGray),
+        t.muted(),
     ));
     match oldest_alert(app) {
         Some(alert) => {
@@ -946,18 +971,15 @@ fn yield_line(app: &App, width: u16) -> Line<'static> {
             // ellipsis instead of wrapping, which would clip the rest of the
             // line away. The alert keeps its place — it is the oldest fault
             // an operator must not miss — but never at the cost of the row.
-            let prefix = "  ·  alert: ".chars().count() as u16;
+            let prefix = format!("  ·  {} alert: ", icon::WARN).chars().count() as u16;
             let used = spans.iter().map(|s| s.width()).sum::<usize>() as u16;
             let room = width.saturating_sub(used + prefix).max(4) as usize;
             spans.push(Span::styled(
-                format!("  ·  alert: {}", ellipsize(&alert, room)),
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                format!("  ·  {} alert: {}", icon::WARN, ellipsize(&alert, room)),
+                t.err(),
             ));
         }
-        None => spans.push(Span::styled(
-            "  ·  no alerts",
-            Style::default().fg(Color::DarkGray),
-        )),
+        None => spans.push(Span::styled("  ·  no alerts", t.muted())),
     }
     Line::from(spans)
 }
@@ -1004,13 +1026,11 @@ fn oldest_alert(app: &App) -> Option<String> {
 /// (and behind it, as width allows, the rest, least-frequent-first dropped),
 /// or the fixed apply/clear prompt while filtering.
 fn draw_status(app: &App, f: &mut Frame, area: Rect) {
+    let t = &app.theme;
     let mut spans = Vec::new();
     let mut used = 0u16;
     if app.visual {
-        let tag = Span::styled(
-            " -- VISUAL -- ",
-            Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
-        );
+        let tag = Span::styled(" -- VISUAL -- ", t.block());
         used += tag.width() as u16;
         spans.push(tag);
     }
@@ -1026,12 +1046,12 @@ fn draw_status(app: &App, f: &mut Frame, area: Rect) {
             + "  Enter:apply  Esc:clear".chars().count() as u16;
         let room = area.width.saturating_sub(used + fixed).max(4) as usize;
         spans.push(Span::styled(
-            format!(" /{}\u{2588} ", ellipsize(&app.filter, room)),
-            Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+            format!(" /{}{} ", ellipsize(&app.filter, room), icon::CURSOR),
+            t.block(),
         ));
         spans.push(Span::styled(
             "  Enter:apply  Esc:clear",
-            Style::default().fg(Color::DarkGray),
+            t.muted(),
         ));
     } else {
         // The status keeps the guidelines visible: it is truncated with an
@@ -1047,7 +1067,7 @@ fn draw_status(app: &App, f: &mut Frame, area: Rect) {
             .max(4) as usize;
         let status = Span::styled(
             format!(" {} ", ellipsize(&app.status, room)),
-            Style::default().fg(Color::Black).bg(Color::Gray),
+            t.status_block(),
         );
         used += status.width() as u16;
         spans.push(status);
@@ -1066,7 +1086,7 @@ fn draw_status(app: &App, f: &mut Frame, area: Rect) {
             hints = candidate;
         }
         if !hints.is_empty() {
-            spans.push(Span::raw(format!("  {hints}")));
+            spans.push(Span::styled(format!("  {hints}"), t.muted()));
         }
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -1109,7 +1129,7 @@ fn hint_strings(app: &App) -> Vec<String> {
     ]
 }
 
-fn draw_help(f: &mut Frame) {
+fn draw_help(t: &Theme, f: &mut Frame) {
     // Compact: fits a 24-row terminal with a row to spare — a help modal
     // that does not fit is help nobody reads. Below the floor the whole frame
     // is the too-small notice, so this only ever renders at ≥ MIN_HEIGHT.
@@ -1117,7 +1137,7 @@ fn draw_help(f: &mut Frame) {
     let body = vec![
         Line::from(Span::styled(
             " BPIC station console — keys ",
-            Style::default().bold(),
+            Style::default(),
         )),
         Line::from(""),
         Line::from(" r        run the recipe on all sites (sim, streamed live)"),
@@ -1139,30 +1159,22 @@ fn draw_help(f: &mut Frame) {
         Line::from(""),
         Line::from(Span::styled(
             " Only SIM is served by this build — M lists what ONLINE/OFFLINE/",
-            Style::default(),
+            t.muted(),
         )),
         Line::from(Span::styled(
             " CALIBRATION would need; events shown == journal.",
-            Style::default(),
+            t.muted(),
         )),
     ];
     f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(
-        Paragraph::new(body).block(
-            Block::default()
-                .title(" help ")
-                .borders(Borders::ALL)
-                .style(Style::default().bg(Color::Black)),
-        ),
-        area,
-    );
+    f.render_widget(Paragraph::new(body).block(t.modal_block().title(" help ")), area);
 }
 
 /// Below the floor: say so honestly, name the dimensions, keep the quit keys
 /// working (the event loop keeps running behind this frame).
-fn draw_too_small(f: &mut Frame, area: Rect) {
+fn draw_too_small(t: &Theme, f: &mut Frame, area: Rect) {
     let body = vec![
-        Line::from(Span::styled("terminal too small", Style::default().bold())),
+        Line::from(Span::styled("terminal too small", t.accent())),
         Line::from(format!(
             "bpic needs at least {}x{} (now {}x{})",
             state::MIN_WIDTH,
@@ -1175,11 +1187,7 @@ fn draw_too_small(f: &mut Frame, area: Rect) {
     let rect = centered(52, 6, area);
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(body).block(
-            Block::default()
-                .title(" bpic ")
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(body).block(t.modal_block().title(" bpic ")),
         rect,
     );
 }
@@ -1206,7 +1214,7 @@ fn ellipsize(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::state::Session;
+    use super::state::{McuRow, Session};
     use crate::users::Role;
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -1401,7 +1409,7 @@ mod tests {
         assert!(text.contains("served"), "SIM must show as served");
         assert!(text.contains("refused"), "the others must show as refused");
         assert!(text.contains("(current)"), "the active mode must be labelled");
-        assert!(text.contains('>'), "the highlighted candidate must be marked");
+        assert!(text.contains(icon::ACTIVE), "the highlighted candidate must be marked");
     }
     /// The header shows who is signed in — "—" when nobody is (absent data
     /// renders as absent data), and the role tag is text, never colour alone.
@@ -1431,5 +1439,107 @@ mod tests {
         assert!(!text.contains("hunter2"), "the password must never render");
         assert!(text.contains("******"), "one star per character");
         assert!(text.contains("bpic users add"), "the overlay names the account source");
+    }
+
+    /// Every verdict carries its symbol beside its word — the word is the
+    /// signal, the symbol the scannable cue (skill: colour is never the only
+    /// signal; pair it with a symbol).
+    #[test]
+    fn states_carry_their_symbol_beside_the_word() {
+        let mut app = App::new("R1", 4, "run-icons");
+        // A fresh site's recorded state is "—"; give site 1 a state word so
+        // the assertion is about a real STATE cell, not the absent-data dash.
+        let ev = bpic_domain::event::RunEvent {
+            schema_version: 1,
+            sdk_version: None,
+            event_id: "e1".into(),
+            run_id: "run-icons".into(),
+            attempt_id: "a1".into(),
+            site: 1,
+            kind: bpic_domain::event::EventKind::StationState,
+            ts_mono_ms: 0,
+            ts_wall: String::from("1970-01-01T00:00:00Z"),
+            clock_jump: false,
+            payload: serde_json::json!({ "state": "IDLE" }),
+        };
+        app.sites[0].absorb(&ev);
+        // Dashboard: site 1 carries the idle symbol beside its state word.
+        let text = render(&mut app, 120, 30).join("\n");
+        assert!(
+            text.contains(&format!("{} IDLE", icon::IDLE)),
+            "the idle site pairs its symbol with its state word:\n{text}"
+        );
+        // MCU pane: all four verdict words with their symbols.
+        app.view = View::Mcu;
+        app.mcu_rows = vec![
+            McuRow { label: "WIB".into(), port: "COM3".into(), state: "ONLINE".into(), detail: "ok".into(), age_ms: Some(120) },
+            McuRow { label: "TIB2".into(), port: "tcp://".into(), state: "OFFLINE".into(), detail: "down".into(), age_ms: None },
+            McuRow { label: "TIB3".into(), port: "COM9".into(), state: "LINK ERROR".into(), detail: "timeout".into(), age_ms: None },
+            McuRow { label: "TIB4".into(), port: "COM8".into(), state: "NOT PROBED".into(), detail: "off".into(), age_ms: None },
+        ];
+        let text = render(&mut app, 120, 30).join("\n");
+        for (glyph, word) in [
+            (icon::ONLINE, "ONLINE"),
+            (icon::OFFLINE, "OFFLINE"),
+            (icon::WARN, "LINK ERROR"),
+            (icon::UNKNOWN, "NOT PROBED"),
+        ] {
+            assert!(
+                text.contains(&format!("{glyph} {word}")),
+                "missing '{glyph} {word}' in:\n{text}"
+            );
+        }
+        // Health overlay: the safety line pairs its symbol with its word.
+        app.health_open = true;
+        let text = render(&mut app, 120, 30).join("\n");
+        assert!(
+            text.contains(&format!("{} OK", icon::OK)),
+            "health safety line:\n{text}"
+        );
+    }
+
+    /// The mono tier (`NO_COLOR`) keeps every word and every symbol: dropping
+    /// colour must drop no information (skill: the console's colour is never
+    /// its only signal).
+    #[test]
+    fn the_mono_tier_keeps_every_word_and_symbol() {
+        let mut app = App::new("R1", 4, "run-mono");
+        app.theme = Theme::mono();
+        app.view = View::Mcu;
+        app.mcu_rows = vec![McuRow {
+            label: "WIB".into(),
+            port: "COM3".into(),
+            state: "ONLINE".into(),
+            detail: String::new(),
+            age_ms: None,
+        }];
+        let text = render(&mut app, 120, 30).join("\n");
+        assert!(text.contains("MCU LINKS"), "the pane itself survives mono:\n{text}");
+        assert!(
+            text.contains(&format!("{} ONLINE", icon::ONLINE)),
+            "link symbols survive mono:\n{text}"
+        );
+        assert!(text.contains(" SIM "), "the mode badge survives mono");
+        assert!(text.contains("user:—"), "the identity survives mono");
+    }
+
+    /// The active tab is marked where an inactive tab carries its leading
+    /// space, so switching panes never shifts the strip — and the marker
+    /// survives monochrome, unlike a background block.
+    #[test]
+    fn the_active_tab_is_marked_and_the_marker_moves() {
+        let mut app = App::new("R1", 4, "run-tab");
+        let text = render(&mut app, 120, 30).join("\n");
+        assert!(
+            text.contains(&format!("{}1:SITES", icon::ACTIVE)),
+            "the sites tab is marked active:\n{text}"
+        );
+        app.view = View::Events;
+        let text = render(&mut app, 120, 30).join("\n");
+        assert!(text.contains(&format!("{}2:EVENTS", icon::ACTIVE)));
+        assert!(
+            !text.contains(&format!("{}1:SITES", icon::ACTIVE)),
+            "the marker must move to the active tab, not duplicate:\n{text}"
+        );
     }
 }

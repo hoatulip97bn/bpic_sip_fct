@@ -11,6 +11,7 @@ use bpic_domain::event::{EventKind, RunEvent};
 use bpic_flow::IrRecipe;
 use bpic_sim::Scenario;
 
+use super::theme::Theme;
 use crate::{result, uart_log, users::Role, StationMode};
 
 /// The panes the console can show. `1`..=`6` select them directly.
@@ -412,6 +413,11 @@ pub struct Session {
 
 /// Everything the console holds.
 pub struct App {
+    /// The semantic palette every frame is drawn with (skill: semantic
+    /// style tokens — no colour literal lives outside `tui::theme`).
+    /// Resolved once at startup from `NO_COLOR`; a frame never re-reads the
+    /// environment, so two frames of one session can never disagree.
+    pub theme: Theme,
     pub view: View,
     pub selected: usize,
     pub sites: Vec<SiteState>,
@@ -535,6 +541,7 @@ impl App {
     pub fn new(profile: &str, sites: u16, run_id: &str) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
+            theme: Theme::from_env(),
             view: View::default(),
             selected: 0,
             sites: (1..=sites).map(SiteState::new).collect(),
