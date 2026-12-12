@@ -474,13 +474,18 @@ fn extract_brackets(s: &str) -> Vec<String> {
 }
 
 /// Lint diagnostics (plan §4 `bpic flow lint`): unknown capability keys,
-/// unknown measure functions and missing evidence entries are errors, not
-/// warnings, in production profiles.
+/// unknown rule refs, unknown measure functions and missing evidence entries
+/// are errors, not warnings, in production profiles.
 ///
 /// Function names are compared case-insensitively: the vendor lowercases the
 /// FUNCTION column before dispatch (`sequence.py::TestItem.__init__`), so a
 /// plan that runs on CYG runs here whatever its casing.
-pub fn lint(recipe: &IrRecipe, known_capabilities: &[&str], known_functions: &[&str]) -> Vec<String> {
+pub fn lint(
+    recipe: &IrRecipe,
+    known_capabilities: &[&str],
+    known_rules: &[&str],
+    known_functions: &[&str],
+) -> Vec<String> {
     let mut out = Vec::new();
     for step in &recipe.steps {
         match step {
@@ -488,6 +493,14 @@ pub fn lint(recipe: &IrRecipe, known_capabilities: &[&str], known_functions: &[&
                 if !known_capabilities.contains(&capability.as_str()) {
                     out.push(format!(
                         "recipe {}: unknown capability '{capability}'",
+                        recipe.id
+                    ));
+                }
+            }
+            IrStep::Validate { rule_ref, .. } => {
+                if !known_rules.contains(&rule_ref.as_str()) {
+                    out.push(format!(
+                        "recipe {}: unknown rule '{rule_ref}'",
                         recipe.id
                     ));
                 }
@@ -503,7 +516,6 @@ pub fn lint(recipe: &IrRecipe, known_capabilities: &[&str], known_functions: &[&
                     ));
                 }
             }
-            IrStep::Validate { .. } => {}
         }
     }
     if recipe.evidence.is_empty() {
@@ -543,7 +555,7 @@ recipes:
         let rs = compile_yaml(IDENTITY_YAML).unwrap();
         assert_eq!(rs.len(), 1);
         assert_eq!(rs[0].id, "fixture.identity");
-        assert!(lint(&rs[0], &["fixture.identity.read"], &[]).is_empty());
+        assert!(lint(&rs[0], &["fixture.identity.read"], &["station_profile.expected_fixture"], &[]).is_empty());
     }
 
     #[test]
@@ -570,14 +582,40 @@ recipes:
         assert!(rs[0].steps[0].skipped());
         assert!(!rs[0].steps[1].skipped());
         // Disabling does not launder an unknown capability.
-        assert!(!lint(&rs[0], &["other.cap"], &[]).is_empty());
+        assert!(!lint(&rs[0], &["other.cap"], &[], &[]).is_empty());
     }
 
     #[test]
     fn lint_flags_unknown_capability() {
         let rs = compile_yaml(IDENTITY_YAML).unwrap();
-        let diags = lint(&rs[0], &["other.cap"], &[]);
+        let diags = lint(&rs[0], &["other.cap"], &[], &[]);
         assert!(!diags.is_empty());
+    }
+
+    #[test]
+    fn lint_flags_unknown_rule_refs() {
+        // A rule the executor does not know is an error, not a warning: an
+        // unknown rule that reaches a journal is a check nobody performed.
+        let yaml = r#"
+recipes:
+  - id: rulecheck
+    steps:
+      - op: capture
+        capture: fixture_sn
+        operation: fixture.identity.read
+      - op: validate
+        validate: fixture_sn
+        rule_ref: station_profile.expected_fixturee
+    evidence: [site]
+"#;
+        let rs = compile_yaml(yaml).unwrap();
+        let diags = lint(&rs[0], &["fixture.identity.read"], &["station_profile.expected_fixture"], &[]);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].contains("unknown rule"), "{diags:?}");
+        // The known rule passes.
+        let ok = yaml.replace("expected_fixturee", "expected_fixture");
+        let rs = compile_yaml(&ok).unwrap();
+        assert!(lint(&rs[0], &["fixture.identity.read"], &["station_profile.expected_fixture"], &[]).is_empty());
     }
 
     // ---- CYG-faithful `measure` items (plan execution audit) ----
@@ -707,9 +745,9 @@ recipes:
         let rs = compile_yaml(MEASURE_YAML).unwrap();
         // The vendor lowercases FUNCTION before dispatch, so lint must not
         // care about casing either.
-        assert!(lint(&rs[0], &[], &["mcu.selfcheck", "mcu.getinfo"]).is_empty());
+        assert!(lint(&rs[0], &[], &[], &["mcu.selfcheck", "mcu.getinfo"]).is_empty());
         // Both MCU.GetInfo steps are flagged; SELF_TEST is not.
-        let diags = lint(&rs[0], &[], &["mcu.selfcheck"]);
+        let diags = lint(&rs[0], &[], &[], &["mcu.selfcheck"]);
         assert_eq!(diags.len(), 2, "{diags:?}");
         assert!(diags.iter().all(|d| d.contains("MCU.GetInfo")), "{diags:?}");
     }

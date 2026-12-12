@@ -29,8 +29,8 @@ pub const R1_CAPABILITIES: &[&str] = &[
     "calibration.status.read",
 ];
 
-/// Validation rules the R1 executor can apply (flow lint is capability-only;
-/// `tools::lint` checks both lists so an unknown rule cannot reach a journal).
+/// Validation rules the R1 executor can apply. Flow lint checks this list too,
+/// so an unknown rule cannot reach a journal.
 pub const R1_RULES: &[&str] = &["station_profile.expected_fixture", "calibration.required"];
 
 /// Measure functions the R1 backends implement (flow lint allow-list for

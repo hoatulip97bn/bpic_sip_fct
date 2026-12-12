@@ -1700,6 +1700,7 @@ recipes:
         let diags = bpic_flow::lint(
             &bpic_flow::compile_yaml(TEMPLATE).unwrap().into_iter().next().unwrap(),
             crate::R1_CAPABILITIES,
+            crate::R1_RULES,
             crate::R1_FUNCTIONS,
         );
         assert!(diags.is_empty(), "{diags:?}");
