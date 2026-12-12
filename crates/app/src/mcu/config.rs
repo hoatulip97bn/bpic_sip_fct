@@ -1,10 +1,10 @@
-//! Device configuration for the MCU monitor: how many MCUs (WIB/TIB links)
-//! the station has, and how each one is reached.
+//! Device configuration for the station's MCU links: how many MCUs
+//! (WIB/TIB) the station has, and how each one is reached.
 //!
 //! The file is TOML (already a workspace dependency) and lives next to the
 //! exe by default (`mcu_devices.toml`). One `[[mcu]]` entry == one serial
 //! link == one MCU; the entry count *is* the configured MCU count. Saving an
-//! edit hot-reloads the GUI (no restart).
+//! edit hot-reloads the console (no restart).
 //!
 //! Online semantics come from the fixture contract, not guesswork: each TIB
 //! has its own serial link (Trantest `GeneralConfig.json` declares one port
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceSec {
-    /// Shown in the window title and header.
+    /// Shown in the console header.
     pub name: String,
     /// Full sweep cadence in milliseconds (clamped to 200..=60_000).
     pub poll_interval_ms: u64,
@@ -91,12 +91,12 @@ impl DeviceConfig {
 
 /// Sample written next to the exe on first run. Mirrors the verified WIB
 /// setup (COM3 @ 230400) plus a commented TIB template.
-pub const SAMPLE_CONFIG: &str = r#"# bpic-gui device configuration.
+pub const SAMPLE_CONFIG: &str = r#"# bpic station console — MCU device configuration.
 #
-# Number of [[mcu]] entries = number of MCUs the monitor watches.
+# Number of [[mcu]] entries = number of MCUs the console watches.
 # Each entry is ONE serial link: the port is opened, `<probe_cmd>\n` is sent,
 # and the MCU counts as ONLINE when the reply contains '_done' (the CYG
-# contract marker). Save this file and the GUI reloads it automatically.
+# contract marker). Save this file and the console reloads it automatically.
 
 [device]
 name = "BPIC WIB station"
@@ -119,7 +119,7 @@ baud  = 230400
 # probe_cmd = "tt_info"   # optional, default tt_info
 "#;
 
-/// Parse the config file. Errors are strings meant for the GUI banner.
+/// Parse the config file. Errors are strings meant for the console status.
 pub fn load(path: &Path) -> Result<DeviceConfig, String> {
     let text =
         fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -204,7 +204,7 @@ baud = 115200
 
     #[test]
     fn invalid_toml_is_a_string_error_not_a_panic() {
-        let dir = std::env::temp_dir().join("bpic_gui_cfg_test_invalid");
+        let dir = std::env::temp_dir().join("bpic_mcu_cfg_test_invalid");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bad.toml");
@@ -216,7 +216,7 @@ baud = 115200
 
     #[test]
     fn missing_file_creates_the_sample() {
-        let dir = std::env::temp_dir().join("bpic_gui_cfg_test_missing");
+        let dir = std::env::temp_dir().join("bpic_mcu_cfg_test_missing");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mcu_devices.toml");

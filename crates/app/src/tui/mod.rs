@@ -271,15 +271,16 @@ fn locate_mcu_config() -> std::path::PathBuf {
     exe_dir.unwrap_or(cwd)
 }
 
-/// Start the MCU liveness monitor: same config file and same probe verdicts
-/// as the standalone `bpic-gui` — one definition of ONLINE for the whole
-/// station. On Windows a background thread sweeps every link over its serial
-/// port; elsewhere the pane still lists the configured MCUs, honestly
-/// labelled NOT PROBED (this OS has no serial stack for them).
+/// Start the MCU liveness monitor: the console's own `mcu` module is the one
+/// definition of ONLINE for the whole station (the former standalone
+/// `bpic-gui` window was removed; its probe and config live on here). On
+/// Windows a background thread sweeps every link over its serial port;
+/// elsewhere the pane still lists the configured MCUs, honestly labelled
+/// NOT PROBED (this OS has no serial stack for them).
 fn start_mcu_monitor(app: &mut App) {
     let path = locate_mcu_config();
     app.mcu_cfg_path = path.clone();
-    let (cfg, notice) = bpic_gui::config::load_or_create_sample(&path);
+    let (cfg, notice) = crate::mcu::config::load_or_create_sample(&path);
     app.mcu_cfg_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
 
     let base_note = match notice {
@@ -296,7 +297,7 @@ fn start_mcu_monitor(app: &mut App) {
     #[cfg(windows)]
     {
         let shared = std::sync::Arc::new(std::sync::Mutex::new(cfg));
-        let (tx, rx) = std::sync::mpsc::channel::<bpic_gui::poll::Sweep>();
+        let (tx, rx) = std::sync::mpsc::channel::<crate::mcu::poll::Sweep>();
         // Bridge: sweep verdicts -> console messages. When the console is
         // gone its receiver drops and the poller exits on its next send —
         // no stop flag to thread through the view model.
@@ -311,7 +312,7 @@ fn start_mcu_monitor(app: &mut App) {
         });
         let worker_cfg = std::sync::Arc::clone(&shared);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        std::thread::spawn(move || bpic_gui::poll::poll_loop(worker_cfg, tx, stop));
+        std::thread::spawn(move || crate::mcu::poll::poll_loop(worker_cfg, tx, stop));
         app.mcu_shared = Some(shared);
         app.mcu_note = base_note;
     }
@@ -325,7 +326,7 @@ fn start_mcu_monitor(app: &mut App) {
 }
 
 #[cfg(windows)]
-fn snapshot_row(s: &bpic_gui::poll::McuSnapshot) -> McuRow {
+fn snapshot_row(s: &crate::mcu::poll::McuSnapshot) -> McuRow {
     McuRow {
         label: s.label.clone(),
         port: s.port.clone(),
@@ -338,7 +339,7 @@ fn snapshot_row(s: &bpic_gui::poll::McuSnapshot) -> McuRow {
 /// Configured-but-not-probed rows: the fallback when no poller thread is
 /// running (non-Windows, or a platform without serial probing). The pane
 /// says so in words rather than pretending a verdict.
-fn config_rows(cfg: &bpic_gui::config::DeviceConfig) -> Vec<McuRow> {
+fn config_rows(cfg: &crate::mcu::config::DeviceConfig) -> Vec<McuRow> {
     cfg.mcu
         .iter()
         .map(|m| McuRow {
@@ -353,15 +354,16 @@ fn config_rows(cfg: &bpic_gui::config::DeviceConfig) -> Vec<McuRow> {
 
 /// Hot-reload the device config when the file changed on disk — the same
 /// contract the standalone monitor keeps: save the edit, no restart.
-fn check_mcu_reload(app: &mut App) {
+/// Returns whether the reload changed anything visible.
+fn check_mcu_reload(app: &mut App) -> bool {
     let Ok(mtime) = std::fs::metadata(&app.mcu_cfg_path).and_then(|m| m.modified()) else {
-        return;
+        return false;
     };
     if app.mcu_cfg_mtime == Some(mtime) {
-        return;
+        return false;
     }
     app.mcu_cfg_mtime = Some(mtime);
-    match bpic_gui::config::load(&app.mcu_cfg_path) {
+    match crate::mcu::config::load(&app.mcu_cfg_path) {
         Ok(cfg) => {
             if let Some(shared) = &app.mcu_shared {
                 if let Ok(mut guard) = shared.lock() {
@@ -374,6 +376,7 @@ fn check_mcu_reload(app: &mut App) {
         }
         Err(e) => app.mcu_note = format!("config reload failed: {e}"),
     }
+    true
 }
 
 fn write_journal(app: &mut App) -> Result<()> {
@@ -426,7 +429,7 @@ fn load_journal(app: &mut App, path: &std::path::Path) -> Result<()> {
 mod win_console {
     use std::io::Write;
 
-    // Dependency-free Win32 FFI, the same philosophy as `bpic-gui`.
+    // Dependency-free Win32 FFI — the crate's standing philosophy.
     #[link(name = "kernel32")]
     extern "system" {
         fn GetConsoleWindow() -> isize;

@@ -15,7 +15,6 @@ members = [
     "crates/ui",
     "crates/mcp",
     "crates/app",
-    "crates/gui",
 ]
 
 [workspace.package]
@@ -48,4 +47,3 @@ bpic-handler = { path = "crates/handler" }
 bpic-plugin-host = { path = "crates/plugin_host" }
 bpic-ui-profile = { path = "crates/ui_profile" }
 bpic-mcp = { path = "crates/mcp" }
-bpic-gui = { path = "crates/gui" }

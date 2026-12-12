@@ -1,4 +1,4 @@
-//! Per-MCU liveness polling for the monitor.
+//! Per-MCU liveness polling for the station console's MCU pane.
 //!
 //! One sweep = walk the configured MCU list; for each entry open its serial
 //! link, send `<probe_cmd>\n` (CYG contract: `tt_*` commands are LF-
@@ -20,7 +20,7 @@ use bpic_domain::Result as DomainResult;
 use bpic_hal::windows::{UartConfig, WinUartPort};
 use bpic_hal::UartPort;
 
-use crate::config::DeviceConfig;
+use super::config::DeviceConfig;
 
 /// Liveness verdict for one MCU link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -80,7 +80,6 @@ dependencies = [
  "bpic-cyg",
  "bpic-domain",
  "bpic-flow",
- "bpic-gui",
  "bpic-hal",
  "bpic-handler",
  "bpic-mcp",
@@ -96,6 +95,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "toml",
 ]
 
 [[package]]
@@ -123,16 +123,6 @@ dependencies = [
  "serde",
  "serde_yaml",
  "thiserror",
-]
-
-[[package]]
-name = "bpic-gui"
-version = "0.1.0"
-dependencies = [
- "bpic-domain",
- "bpic-hal",
- "serde",
- "toml",
 ]
 
 [[package]]

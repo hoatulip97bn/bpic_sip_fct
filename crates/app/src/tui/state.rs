@@ -258,7 +258,7 @@ pub struct App {
     pub mcu_cfg_mtime: Option<std::time::SystemTime>,
     /// The config shared with the Windows poller thread (hot-reload swaps
     /// its contents in place). None where no poller runs.
-    pub mcu_shared: Option<std::sync::Arc<std::sync::Mutex<bpic_gui::config::DeviceConfig>>>,
+    pub mcu_shared: Option<std::sync::Arc<std::sync::Mutex<crate::mcu::config::DeviceConfig>>>,
     /// What the last frame drew where — mouse hit-testing.
     pub hit: HitRegions,
     pub recipe: Option<IrRecipe>,

@@ -3,6 +3,9 @@
 //! Windows engineering probe (read-only allow-list, no recipe, no journal).
 
 pub mod durable;
+/// MCU device config + liveness probe (the console's MCU pane; the single
+/// definition of ONLINE for a WIB/TIB link).
+pub mod mcu;
 pub mod mcp;
 pub mod result;
 pub mod session;
