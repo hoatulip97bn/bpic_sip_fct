@@ -264,16 +264,6 @@ impl WinUartPort {
         Ok(Self { handle })
     }
 
-    /// Drop buffered *incoming* bytes — the `.NET DiscardInBuffer()` /
-    /// bridge equivalent: each command starts from a clean channel, so a
-    /// late reply from a timed-out command can never be read as the answer
-    /// to the next one.
-    pub fn purge_input(&mut self) -> Result<()> {
-        check(
-            unsafe { PurgeComm(self.handle, PURGE_RXCLEAR) },
-            "PurgeComm",
-        )
-    }
 }
 
 impl UartPort for WinUartPort {
@@ -328,6 +318,16 @@ impl UartPort for WinUartPort {
         }
         buf.truncate(read as usize);
         Ok(buf)
+    }
+
+    fn purge_input(&mut self) -> Result<()> {
+        // PurgeComm is the `.NET DiscardInBuffer()` / bridge equivalent: each
+        // command starts from a clean channel, so a late reply from a timed-out
+        // command can never be read as the answer to the next one.
+        check(
+            unsafe { PurgeComm(self.handle, PURGE_RXCLEAR) },
+            "PurgeComm",
+        )
     }
 }
 

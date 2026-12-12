@@ -11,6 +11,12 @@ pub trait UartPort {
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()>;
     /// Read available bytes (may return partial frames; callers buffer).
     fn read_bytes(&mut self, max: usize) -> Result<Vec<u8>>;
+    /// Drop buffered *incoming* bytes so the next command starts from a clean
+    /// channel: a late reply from a timed-out command can never be read as the
+    /// answer to the next one (the `.NET DiscardInBuffer()` discipline the
+    /// verified probe follows). A port with nothing queued succeeds trivially;
+    /// a port that cannot purge says so by failing.
+    fn purge_input(&mut self) -> Result<()>;
 }
 
 /// Read-only identity capability — the first engineering increment (plan §6).

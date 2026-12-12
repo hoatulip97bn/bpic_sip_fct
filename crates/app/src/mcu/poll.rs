@@ -192,6 +192,10 @@ mod tests {
         fn read_bytes(&mut self, _max: usize) -> DomainResult<Vec<u8>> {
             Ok(self.chunks.pop_front().unwrap_or_default())
         }
+        fn purge_input(&mut self) -> DomainResult<()> {
+            // Scripted chunks are deterministic: nothing stale can be queued.
+            Ok(())
+        }
     }
 
     fn done_reply() -> Vec<u8> {

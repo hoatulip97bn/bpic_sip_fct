@@ -112,6 +112,12 @@ impl UartPort for SimPort {
         // reads return nothing (single-owner exchange uses exchange()).
         Ok(Vec::new())
     }
+
+    fn purge_input(&mut self) -> Result<()> {
+        // Scripted responses are deterministic and travel through exchange(),
+        // never the port's read side: there is no stale input to drop.
+        Ok(())
+    }
 }
 
 impl SimPort {
