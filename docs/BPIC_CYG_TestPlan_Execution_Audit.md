@@ -70,18 +70,29 @@ Ký hiệu: ✅ đã vá (kèm commit) · ⏳ hoãn có chủ đích (§3).
 
 ## 3. Gap còn lại — hoãn có chủ đích, đã ghi
 
+> **Đã đóng sau audit (không còn hoãn).** D1 + D10: `6c6dc7d` dựng
+> `LiveBackend` — `measure` dispatch qua UART thật (`purge_input` → write →
+> chờ completion marker), enforce `timeout_ms` qua `hal` (timeout là
+> **bằng chứng**, không phải crash: `error_raised` + Refused kèm số byte đã
+> thấy), **cùng hình journal** với SIM (parity test ghim 15 event của
+> template shipped); `b282d66` nối `bpic run --mode online` vào
+> `durable::write_run` (Windows; fixture link đọc từ `mcu_devices.toml` —
+> entry `[[mcu]]` đầu tiên; mọi refusal — mode lạ, thiếu config, sai nền tảng,
+> step-through — rơi xuống **trước khi tạo bất kỳ file nào**). D2 vẫn mở — và
+> đã xác nhận lại: **không có Lua implementation** của `version.VendorId` /
+> `fixture.getSlotID` trong bundle vendor, nên không có nguồn sự thật để
+> script (refuse đúng chuẩn).
+
 | # | Hole | Vì sao hoãn |
 |---|---|---|
-| D1 | Live backend (phần cứng) chưa dispatch measure — mới SIM | Nối UART thật: `SimBackend::measure` thành `LiveBackend::measure`, **cùng hình journal** (tx/rx/measurement/step_end) |
 | D2 | `version.VendorId`, `fixture.getSlotID` — chỉ xuất hiện trong CSV, **không có Lua implementation** trong bundle | Nguồn sự thật chưa xác định ⇒ không script, không đoán (refuse đúng chuẩn) |
 | D3 | Từ vựng đầy đủ của TP1V08 (`MCU.SendCmd`, `bpicSip.*`, `SFC.*`, `Global.calculate…`) | R2; lint refuse thẳng thắn từng function cho đến khi backend script nó |
 | D4 | `FAIL_COUNT` trọng số / `fail_limit` (C9) | Executor hiện dừng ở failure đầu tiên (ngữ nghĩa `fail_limit=1`); trọng số per-item để R2 |
 | D5 | Group-run mode (vòng lặp group của `sequencer.py`) | Recipe chạy top-down; `group` là metadata trong journal |
-| D6 | Cột `UNIT` chưa mang vào measurement payload (`last_unit=None` ở TUI) | CSV không nhất quán (`mOhm`/`mohm`); chuẩn hoá khi nối live backend |
+| D6 | Cột `UNIT` chưa mang vào measurement payload (`last_unit=None` ở TUI) | CSV không nhất quán (`mOhm`/`mohm`); cần chuẩn hoá trước khi mang vào payload — để R2 |
 | D7 | `VISIBLE` đã journal nhưng TUI chưa lọc hiển thị theo | Presentation-only; để R2 |
 | D8 | `APPLEPASS`/`COF`/`PDCA` — metadata báo cáo của vendor | Không model; non-goal đã ghi trong README |
 | D9 | Cú pháp tham số `{{LITERAL}}`/`<<VAR>>` | Capture spell thành `capture:`; mapping ghi trong comment `flow` |
-| D10 | `timeout_ms` đã journal nhưng chưa enforce | SIM không có I/O thật; live enforce qua `hal` (D1) |
 
 ---
 

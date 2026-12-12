@@ -6,9 +6,13 @@ code-level resolutions of review gaps G1–G10 (Rev 5 change log).
 No live I/O exists in this slice beyond `uart-test` — a narrow, allow-listed
 Windows engineering probe (read-only commands only; hard deny-list enforced
 in code) — and the console's **MCU Links** pane, which watches which WIB/TIB
-MCUs are online over their per-site serial links. `run` stays
-`--mode sim` only. Production modes are deliberately unwired (the CLI rejects
-them). The console is the only front end: there is no separate GUI.
+MCUs are online over their per-site serial links. `run` defaults to
+`--mode sim`; `--mode online` (Windows) runs the same recipe against the
+fixture link declared in `mcu_devices.toml` — the console itself stays SIM
+until live runs are wired into its worker (the MCU poll sweep owns each port
+during a sweep). Production modes beyond these are deliberately unwired (the
+CLI rejects them). The console is the only front end: there is no separate
+GUI.
 
 ## Layout (plan §2 boundaries)
 
@@ -75,7 +79,9 @@ Arrow keys work side by side with everything: `↑`/`↓` = `j`/`k`, `←`/`→`
 **Sign-in and modes**: the header badge always shows the station mode
 (`SIM` in this build) and `M` opens the mode picker — every mode, with what
 it would need; modes this build cannot serve are refused with the reason,
-never silently switched to. `L` signs in against `<data-dir>/users.toml`.
+never silently switched to. (Live runs exist through the CLI — `run --mode
+online`, Windows; the console keeps serving SIM until live runs are wired
+into its worker.) `L` signs in against `<data-dir>/users.toml`.
 Accounts are made deliberately, from the CLI:
 
 ```sh
@@ -114,7 +120,7 @@ Finished runs write `bpic-tui-<run_id>.jsonl`, which `replay`/`result`/
 `uart-log` read back unchanged.
 
 ```sh
-cargo test --workspace          # 230 tests, no network, no I/O outside tempdir
+cargo test --workspace          # 248 tests, no network, no I/O outside tempdir
 cargo run -p bpic -- doctor --profile cyg --read-only
 cargo run -p bpic -- lint examples/recipes/fixture_identity.yaml
 cargo run -p bpic -- lint examples/recipes/mcu_info_selftest.yaml
@@ -123,6 +129,8 @@ cargo run -p bpic -- run --mode sim --scenario ok \
 BPIC_EXPECTED_FIXTURE_SN=SIM-FIX-0001 \
   cargo run -p bpic -- run --mode sim --scenario ok \
     --recipe examples/recipes/fixture_identity.yaml --journal /tmp/j.jsonl
+cargo run -p bpic -- run --mode online \
+    --recipe examples/recipes/mcu_info_selftest.yaml  # Windows; link from mcu_devices.toml
 cargo run -p bpic -- replay /tmp/j.jsonl
 cargo run -p bpic -- diff /tmp/j.jsonl /tmp/j2.jsonl
 cargo run -p bpic -- ui-layout examples/ui.toml --width 80
