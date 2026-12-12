@@ -673,11 +673,15 @@ fn event_loop(
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Char('?') | KeyCode::F(1) => app.help = !app.help,
-                    KeyCode::Char('h') | KeyCode::Char('l') | KeyCode::Char('m') => {
+                    KeyCode::Char('h')
+                    | KeyCode::Char('l')
+                    | KeyCode::Char('m')
+                    | KeyCode::Left
+                    | KeyCode::Right => {
                         app.visual = false; // a selection does not span panes
                         let delta = match key.code {
-                            KeyCode::Char('h') => View::ALL.len() - 1,
-                            KeyCode::Char('l') => 1,
+                            KeyCode::Char('h') | KeyCode::Left => View::ALL.len() - 1,
+                            KeyCode::Char('l') | KeyCode::Right => 1,
                             _ => 0,
                         };
                         let i = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);

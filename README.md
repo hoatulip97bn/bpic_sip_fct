@@ -58,7 +58,9 @@ half-page · `gg`/`G` top/bottom · `f` follow · `v` visual mode (`j`/`k`
 extend the selection, `y` yanks the selected lines to the system
 clipboard, `Esc` returns to normal) · `Esc` closes help / leaves visual —
 only `q` quits · `m` jumps to MCU Links · `r` run · `s` cycle scenario ·
-`x` reset board · `?` help.
+`x` reset board · `?` help. Arrow keys work side by side with everything:
+`↑`/`↓` = `j`/`k`, `←`/`→` = `h`/`l` (pane switching included in visual
+mode's neighbours).
 
 **MCU Links pane**: one row per WIB/TIB serial link — `ONLINE` / `OFFLINE` /
 `LINK ERROR`, last-online age, and the evidence line — probed with the same
