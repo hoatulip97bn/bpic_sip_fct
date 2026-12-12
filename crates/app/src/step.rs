@@ -18,6 +18,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bpic_domain::event::{EventBuilder, EventKind, RunEvent, StepRef};
 use bpic_domain::Result;
@@ -281,6 +283,54 @@ pub enum GateDecision {
     Proceed,
     /// Stop before the step. The reason is journaled, not swallowed.
     Stop(String),
+}
+
+/// Cooperative cancellation for a live run. The console sets it (`A`); the
+/// [`AbortGate`] observes it at the next step boundary. A run stops *between*
+/// steps — never mid-step — so the journal never records a half-written step,
+/// and the abort is always a clean, auditable fact.
+///
+/// Cloning shares the same flag: every site worker of one run holds a clone,
+/// and one `cancel()` stops them all.
+#[derive(Clone, Default, Debug)]
+pub struct AbortToken(Arc<AtomicBool>);
+
+impl AbortToken {
+    /// Request cancellation. Idempotent; safe from any thread.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A [`StepGate`] that stops the run when a shared [`AbortToken`] is set.
+///
+/// The gate is only consulted at step boundaries, so an abort is always clean:
+/// the current step finishes, the next one is refused with the reason journaled
+/// as `not_run`. This is the console's `A` key, expressed in the executor's own
+/// vocabulary.
+pub struct AbortGate {
+    token: AbortToken,
+}
+
+impl AbortGate {
+    pub fn new(token: AbortToken) -> Self {
+        Self { token }
+    }
+}
+
+impl StepGate for AbortGate {
+    fn before_step(&mut self, _index: u32, _name: &str) -> Result<GateDecision> {
+        if self.token.is_cancelled() {
+            Ok(GateDecision::Stop("aborted by operator".to_string()))
+        } else {
+            Ok(GateDecision::Proceed)
+        }
+    }
 }
 
 /// The result of running a plan.

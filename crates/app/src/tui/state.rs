@@ -13,7 +13,7 @@ use bpic_sim::Scenario;
 
 use crate::{result, uart_log};
 
-/// The panes the console can show. `1`..=`5` select them directly.
+/// The panes the console can show. `1`..=`6` select them directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
     #[default]
@@ -48,9 +48,9 @@ impl View {
 }
 
 /// One MCU link as the console shows it. The `state` text is the probe
-/// verdict in words — `bpic-gui`'s vocabulary (ONLINE / OFFLINE / LINK
-/// ERROR), plus NOT PROBED where no serial stack exists on this OS. The
-/// word, not the colour, is the signal.
+/// verdict in words (ONLINE / OFFLINE / LINK ERROR, from `mcu::poll`), plus
+/// NOT PROBED where no serial stack exists on this OS. The word, not the
+/// colour, is the signal.
 #[derive(Debug, Clone)]
 pub struct McuRow {
     pub label: String,
@@ -71,6 +71,9 @@ pub enum Phase {
     Running,
     Done,
     Fault,
+    /// The operator stopped the run (`A`). Distinct from `Fault`: nothing
+    /// broke — a person ended it, and the station safed down on purpose.
+    Aborted,
 }
 
 impl Phase {
@@ -80,6 +83,34 @@ impl Phase {
             Phase::Running => "RUNNING",
             Phase::Done => "DONE",
             Phase::Fault => "FAULT",
+            Phase::Aborted => "ABORTED",
+        }
+    }
+}
+
+/// Whether a finished part is released to the sort handler. This is *not* the
+/// DUT verdict: a `Pass` verdict alone never authorises sort (plan G3) — only a
+/// signed station policy or a validated handler `SORT_ACK` does. SIM never
+/// authorises, so `Inhibited` is the only value it produces; the field exists so
+/// the console can never collapse "DUT PASS" and "released to sort" into one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+// SIM only ever produces `Inhibited` (it authorises no sort). `Pending`/`Ack`
+// are the live station's vocabulary, kept here so the console can never be
+// surprised by a state it has no word for.
+#[allow(dead_code)]
+pub enum SortState {
+    #[default]
+    Inhibited,
+    Pending,
+    Ack,
+}
+
+impl SortState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SortState::Inhibited => "INHIBITED",
+            SortState::Pending => "PENDING",
+            SortState::Ack => "ACK",
         }
     }
 }
@@ -99,6 +130,37 @@ pub struct SiteState {
     pub events: Vec<RunEvent>,
     /// Per-site summary, computed when the run finished (or on journal load).
     pub summary: Option<result::RunSummary>,
+    /// Masked DUT identity. SIM records no per-site DUT SN (the fixture serial
+    /// is shared, not a DUT), so this stays `None` and renders `—`; the field
+    /// is the slot the live view model fills. Never invented.
+    pub dut_id: Option<String>,
+    /// Monotonic ms of the first/last event — the honest elapsed basis. The
+    /// wall clock is never used for a duration (it can jump, plan G6).
+    pub first_ts_mono: Option<u64>,
+    pub last_ts_mono: Option<u64>,
+    /// The last recorded measurement, verbatim; `None` is "nothing measured",
+    /// never a zero.
+    pub last_value: Option<String>,
+    pub last_unit: Option<String>,
+    /// Limits and bins: the columns the live view model supplies. SIM records no
+    /// numeric limits/bins, so these stay `None` and render `—` — the structure
+    /// exists, the data does not, and the console says so instead of guessing.
+    pub ll: Option<String>,
+    pub ul: Option<String>,
+    pub hbin: Option<String>,
+    pub sbin: Option<String>,
+    /// First step that did not pass, tracked live (`<index>:<name>`); the
+    /// summary refines it at close.
+    pub first_failure: Option<String>,
+    /// True when a fault landed *after* the last measurement, so that reading no
+    /// longer describes a valid DUT state (plan Rev5: never show a stale value
+    /// as a fresh one).
+    pub value_stale: bool,
+    /// Sort authorisation — separate from the verdict (plan G3).
+    pub sort_state: SortState,
+    /// True when the operator stopped this run (`A`). Set from the `Abort`
+    /// station state; keeps an abort from ever reading as a fault.
+    pub aborted: bool,
 }
 
 impl SiteState {
@@ -111,6 +173,19 @@ impl SiteState {
             reason: None,
             events: Vec::new(),
             summary: None,
+            dut_id: None,
+            first_ts_mono: None,
+            last_ts_mono: None,
+            last_value: None,
+            last_unit: None,
+            ll: None,
+            ul: None,
+            hbin: None,
+            sbin: None,
+            first_failure: None,
+            value_stale: false,
+            sort_state: SortState::default(),
+            aborted: false,
         }
     }
 
@@ -118,14 +193,35 @@ impl SiteState {
     /// `bpic-ui`'s view model: state text verbatim, reason kept, step tracked
     /// by boundaries — and a fault is never rendered as anything else.
     pub fn absorb(&mut self, e: &RunEvent) {
+        // The monotonic span is the honest elapsed basis: first and last event
+        // this site recorded. Never the wall clock (it can jump, plan G6).
+        if self.first_ts_mono.is_none() {
+            self.first_ts_mono = Some(e.ts_mono_ms);
+        }
+        self.last_ts_mono = Some(e.ts_mono_ms);
+
         match e.kind {
             EventKind::StationState => {
-                if let Some(s) = e.payload.get("state").and_then(|v| v.as_str()) {
+                let state_name = e.payload.get("state").and_then(|v| v.as_str());
+                if let Some(s) = state_name {
                     self.state_text = s.to_string();
                 }
                 if let Some(r) = e.payload.get("reason").and_then(|v| v.as_str()) {
                     self.reason = Some(r.to_string());
-                    self.phase = Phase::Fault;
+                    if state_name == Some("Abort") {
+                        // An operator abort is intentional — not a fault. The
+                        // phase lands ABORTED at RunFinished, and the safedown
+                        // that follows is expected, so it must not flip this to
+                        // FAULT.
+                        self.aborted = true;
+                    } else {
+                        self.phase = Phase::Fault;
+                    }
+                    // A hold landing after a measurement leaves that reading
+                    // stale: the DUT is no longer in the state it described.
+                    if self.last_value.is_some() {
+                        self.value_stale = true;
+                    }
                 }
             }
             EventKind::StepBegin => {
@@ -133,39 +229,118 @@ impl SiteState {
                     self.current_step = Some(s.to_string());
                 }
             }
+            EventKind::Measurement => {
+                // The last recorded reading, verbatim. A null value is "nothing
+                // measured", never a zero.
+                self.last_value = render_json_value(e.payload.get("value"));
+                self.last_unit = e
+                    .payload
+                    .get("unit")
+                    .and_then(|v| v.as_str())
+                    .map(|u| u.to_string());
+                self.value_stale = false;
+            }
             EventKind::StepEnd | EventKind::StepSkipped => {
-                self.current_step = None;
-                if e.payload.get("outcome").and_then(|v| v.as_str()) == Some("pass") {
-                    // pass keeps whatever phase we have
-                } else if let Some(tag) = e.payload.get("outcome").and_then(|v| v.as_str()) {
-                    self.reason = e
-                        .payload
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .map(|r| format!("{tag}: {r}"));
-                    self.phase = Phase::Fault;
+                let step = self.current_step.take();
+                match e.payload.get("outcome").and_then(|v| v.as_str()) {
+                    // pass keeps the phase; a skip (no outcome) is a recorded
+                    // decision, never a failure.
+                    Some("pass") | None => {}
+                    Some(tag) => {
+                        if self.first_failure.is_none() {
+                            self.first_failure = Some(first_failure_label(
+                                e.payload.get("step_index").and_then(|v| v.as_u64()),
+                                e.payload
+                                    .get("step")
+                                    .and_then(|v| v.as_str())
+                                    .or(step.as_deref()),
+                            ));
+                        }
+                        self.reason = e
+                            .payload
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .map(|r| format!("{tag}: {r}"));
+                        self.phase = Phase::Fault;
+                        if self.last_value.is_some() {
+                            self.value_stale = true;
+                        }
+                    }
+                }
+            }
+            EventKind::Verdict => {
+                // A per-step verdict; a fail names the first failure live (the
+                // summary refines it at close).
+                if e.payload.get("verdict").and_then(|v| v.as_str()) == Some("fail")
+                    && self.first_failure.is_none()
+                {
+                    if let Some(key) = e.payload.get("key").and_then(|v| v.as_str()) {
+                        self.first_failure = Some(key.to_string());
+                    }
                 }
             }
             EventKind::SafeDown => {
-                self.phase = Phase::Fault;
+                // An abort safes down on purpose; a fault safes down because
+                // something broke. Only the latter is a fault.
+                if !self.aborted {
+                    self.phase = Phase::Fault;
+                }
                 self.reason
                     .get_or_insert_with(|| String::from("station safed down"));
+                if self.last_value.is_some() {
+                    self.value_stale = true;
+                }
             }
             EventKind::ErrorRaised => {
                 self.phase = Phase::Fault;
                 if let Some(err) = e.payload.get("error").and_then(|v| v.as_str()) {
                     self.reason = Some(err.to_string());
                 }
+                if self.last_value.is_some() {
+                    self.value_stale = true;
+                }
             }
             EventKind::RunFinished => {
-                if self.phase != Phase::Fault {
-                    self.phase = Phase::Done;
-                }
+                self.phase = if self.aborted {
+                    Phase::Aborted
+                } else if self.phase != Phase::Fault {
+                    Phase::Done
+                } else {
+                    Phase::Fault
+                };
                 self.current_step = None;
             }
             _ => {}
         }
         self.events.push(e.clone());
+    }
+
+    /// The monotonic span this site's events cover — the honest elapsed time.
+    /// `None` before the first event.
+    pub fn elapsed_ms(&self) -> Option<u64> {
+        match (self.first_ts_mono, self.last_ts_mono) {
+            (Some(a), Some(b)) if b >= a => Some(b - a),
+            _ => None,
+        }
+    }
+
+    /// The last reading as the table shows it: value, unit, and a `stale`
+    /// marker when a fault landed after it. `—` when nothing was measured.
+    pub fn last_value_display(&self) -> String {
+        match &self.last_value {
+            None => String::from("—"),
+            Some(v) => {
+                let mut s = v.clone();
+                if let Some(u) = &self.last_unit {
+                    s.push(' ');
+                    s.push_str(u);
+                }
+                if self.value_stale {
+                    s.push_str(" (stale)");
+                }
+                s
+            }
+        }
     }
 
     /// Recompute the summary from the events this site recorded.
@@ -214,6 +389,17 @@ pub struct HitRegions {
     pub site_rows: Vec<(u16, usize)>,
 }
 
+/// Layout breakpoints (skill: responsive design — a pane below its minimum
+/// folds away instead of shrinking; below the floor, say so).
+pub const MIN_WIDTH: u16 = 60;
+pub const MIN_HEIGHT: u16 = 12;
+/// Dashboard detail pane needs ~42 columns beside the table; below this the
+/// pane folds and `Enter` opens it as an overlay.
+pub const DETAIL_FOLD_WIDTH: u16 = 100;
+/// MCU table: EVIDENCE folds below this, LAST ONLINE below it too.
+pub const MCU_EVIDENCE_FOLD_WIDTH: u16 = 90;
+pub const MCU_AGE_FOLD_WIDTH: u16 = 72;
+
 /// Everything the console holds.
 pub struct App {
     pub view: View,
@@ -223,6 +409,13 @@ pub struct App {
     pub scenario_name: String,
     pub profile: String,
     pub run_id: String,
+    /// Lot / route / operator identity for the header. SIM records none of
+    /// these (no lot is scanned, no operator authenticates), so they stay
+    /// `None` and render `—`; the live station profile fills them. The header
+    /// structure exists so a real lot can never be mistaken for absent data.
+    pub lot: Option<String>,
+    pub route: Option<String>,
+    pub operator: Option<String>,
     pub rx: Option<Receiver<Msg>>,
     /// Sites whose worker has reported (done or err) — run completes at N.
     pub finished_sites: usize,
@@ -240,6 +433,28 @@ pub struct App {
     /// Vim's `g` waits for its second half: `gg` jumps to the top of the
     /// list. A lone `g` does nothing until the next key resolves it.
     pub pending_g: bool,
+    /// True once the frame has unsurfaced work (a drained message, a key,
+    /// a resize): the loop draws only then, never on an unconditional tick.
+    pub dirty: bool,
+    /// Site-detail overlay, shown when the dashboard's detail pane is folded
+    /// away (narrow terminals). `Enter` toggles it; `Esc` closes it.
+    pub detail_open: bool,
+    /// Station-health overlay (`F2`, Rev5 §4): mode, safety/handler/MES,
+    /// storage, MCU summary — the system's health in one place.
+    pub health_open: bool,
+    /// Engineering-trace overlay (`F3`, Rev5 §4): the raw event journal, audit
+    /// view — every recorded fact with its envelope, for diagnosis.
+    pub trace_open: bool,
+    /// First `q`/Ctrl+C while a run is in flight arms the quit; the second
+    /// press quits (the run's journal would not be written — losing it must
+    /// be a conscious act).
+    pub quit_armed: bool,
+    /// Display-only site filter (`/`). Empty = no filter. It never changes
+    /// data or machine state — only which rows the dashboard shows.
+    pub filter: String,
+    /// True while the operator is typing a filter (`/`); Enter commits it,
+    /// Esc abandons it.
+    pub filtering: bool,
     /// Visual mode (vim): `v` selects a range of lines in a list pane,
     /// `j`/`k` extend it, `y` yanks it to the clipboard, `Esc` returns to
     /// normal mode.
@@ -267,6 +482,10 @@ pub struct App {
     /// every sender would make the receiver report disconnect, which the loop
     /// reads as "no more events", not "run over".
     pub tx: Sender<Msg>,
+    /// Cancellation handle for the run in flight. `A` sets it; every site
+    /// worker's step gate observes it at the next step boundary. A fresh token
+    /// is made per run, so a stale cancel can never reach a later run.
+    pub abort_token: crate::step::AbortToken,
 }
 
 /// Scenario names in the order the console cycles them with `s`.
@@ -289,6 +508,9 @@ impl App {
             scenario_name: "ok".into(),
             profile: profile.to_string(),
             run_id: run_id.to_string(),
+            lot: None,
+            route: None,
+            operator: None,
             rx: Some(rx),
             finished_sites: 0,
             total_sites: sites as usize,
@@ -299,6 +521,13 @@ impl App {
             journal_path: None,
             journal_written: false,
             pending_g: false,
+            dirty: true,
+            detail_open: false,
+            health_open: false,
+            trace_open: false,
+            quit_armed: false,
+            filter: String::new(),
+            filtering: false,
             visual: false,
             anchor: 0,
             cursor: 0,
@@ -311,6 +540,7 @@ impl App {
             recipe: None,
             lint_warnings: Vec::new(),
             tx,
+            abort_token: crate::step::AbortToken::default(),
         }
     }
 
@@ -344,6 +574,8 @@ impl App {
         }
         self.finished_sites = 0;
         self.scroll = 0;
+        self.detail_open = false;
+        self.quit_armed = false;
         self.status = String::from("board reset (journal untouched)");
     }
 
@@ -369,5 +601,62 @@ impl App {
         let mut v: Vec<&RunEvent> = self.sites.iter().flat_map(|s| s.events.iter()).collect();
         v.sort_by_key(|e| e.ts_mono_ms);
         v
+    }
+
+    /// Indices of the sites the dashboard shows under the current filter.
+    /// Matching is over the facts the row already carries (site number, state
+    /// text, DUT id, step, reason) — never over anything invented. Empty
+    /// filter = every site.
+    pub fn visible_sites(&self) -> Vec<usize> {
+        if self.filter.is_empty() {
+            return (0..self.sites.len()).collect();
+        }
+        let f = self.filter.to_lowercase();
+        (0..self.sites.len())
+            .filter(|&i| {
+                let s = &self.sites[i];
+                s.site.to_string().contains(&f)
+                    || s.state_text.to_lowercase().contains(&f)
+                    || s.dut_id.as_deref().unwrap_or("").to_lowercase().contains(&f)
+                    || s.current_step.as_deref().unwrap_or("").to_lowercase().contains(&f)
+                    || s.reason.as_deref().unwrap_or("").to_lowercase().contains(&f)
+            })
+            .collect()
+    }
+
+    /// Move the dashboard selection to the next/previous *visible* site, so
+    /// `j`/`k` never land on a row the filter hid. `delta` is +1/-1.
+    pub fn move_selection(&mut self, delta: i64) {
+        let vis = self.visible_sites();
+        if vis.is_empty() {
+            return;
+        }
+        let pos = vis
+            .iter()
+            .position(|&i| i == self.selected)
+            .unwrap_or(0);
+        let next = (pos as i64 + delta).clamp(0, vis.len() as i64 - 1) as usize;
+        self.selected = vis[next];
+    }
+}
+
+/// A measurement value rendered for the table: strings verbatim, numbers
+/// formatted, null/absent as `None` ("nothing measured", never a zero).
+fn render_json_value(v: Option<&serde_json::Value>) -> Option<String> {
+    match v {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(other) => Some(other.to_string()),
+    }
+}
+
+/// The first-failure label, matching the summary's `<index>:<name>` shape so
+/// the live table and the closed summary never disagree about what failed.
+fn first_failure_label(index: Option<u64>, name: Option<&str>) -> String {
+    match (index, name) {
+        (Some(i), Some(n)) => format!("{i}:{n}"),
+        (Some(i), None) => format!("{i}"),
+        (None, Some(n)) => n.to_string(),
+        (None, None) => String::from("?"),
     }
 }

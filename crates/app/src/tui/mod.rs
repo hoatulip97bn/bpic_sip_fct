@@ -124,9 +124,31 @@ pub fn run(args: TuiArgs) -> Result<()> {
     }
 
     let mut terminal = setup_terminal()?;
+    // A panic must not leave raw mode, the alternate screen or mouse capture
+    // behind: the hook restores them (best effort, through the standard
+    // handles — on Windows `win_console::attach` pointed those at the very
+    // console we draw into) before the default hook prints the panic where
+    // it can still be read.
+    install_panic_hook();
     let outcome = event_loop(&mut terminal, &mut app, &recipe);
     teardown_terminal(&mut terminal)?;
     outcome
+}
+
+/// Restore the terminal on panic, then hand the report to the previous hook.
+/// Best effort and idempotent: the normal path tears down explicitly, and a
+/// teardown that already ran makes these no-ops.
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            std::io::stdout(),
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+        );
+        prev(info);
+    }));
 }
 
 // ---------------------------------------------------------------- run driver
@@ -162,6 +184,13 @@ fn start_run(app: &mut App, recipe: &IrRecipe) {
         }
     });
 
+    // A fresh cancellation token per run: `A` sets it, and every site worker's
+    // step gate observes it at the next step boundary. Stored on the console so
+    // the key handler can reach it; cloned into each worker so they share one
+    // flag — one `A` stops the whole run, cleanly, between steps.
+    let abort_token = crate::step::AbortToken::default();
+    app.abort_token = abort_token.clone();
+
     for (i, site_state) in app.sites.iter().enumerate() {
         let site = site_state.site;
         let recipe = recipe.clone();
@@ -169,6 +198,7 @@ fn start_run(app: &mut App, recipe: &IrRecipe) {
         let run_id = app.run_id.clone();
         let tx = app.tx.clone();
         let etx_i = etx.clone();
+        let abort_i = abort_token.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(120 * i as u64));
             let attempt = format!("A{site:02}");
@@ -180,6 +210,7 @@ fn start_run(app: &mut App, recipe: &IrRecipe) {
                 &attempt,
                 site,
                 etx_i,
+                &abort_i,
             );
             match outcome {
                 Ok((_, final_state)) => {
@@ -200,14 +231,17 @@ fn start_run(app: &mut App, recipe: &IrRecipe) {
 }
 
 /// Fold streamed events into the console and keep the run bookkeeping honest.
-fn drain(app: &mut App) {
+/// Returns whether anything visible changed — the loop draws only then.
+fn drain(app: &mut App) -> bool {
+    let mut changed = false;
     loop {
-        let Some(rx) = app.rx.as_ref() else { return };
+        let Some(rx) = app.rx.as_ref() else { return changed };
         match rx.try_recv() {
             Ok(Msg::Ev(e)) => {
                 if let Some(s) = app.sites.iter_mut().find(|s| s.site == e.site) {
                     s.absorb(&e);
                 }
+                changed = true;
             }
             Ok(Msg::SiteDone { site, final_state }) => {
                 if let Some(s) = app.sites.iter_mut().find(|s| s.site == site) {
@@ -217,6 +251,7 @@ fn drain(app: &mut App) {
                     }
                 }
                 app.finished_sites += 1;
+                changed = true;
             }
             Ok(Msg::SiteErr { site, err }) => {
                 if let Some(s) = app.sites.iter_mut().find(|s| s.site == site) {
@@ -225,8 +260,12 @@ fn drain(app: &mut App) {
                     s.refresh_summary();
                 }
                 app.finished_sites += 1;
+                changed = true;
             }
-            Ok(Msg::Mcu(rows)) => app.mcu_rows = rows,
+            Ok(Msg::Mcu(rows)) => {
+                app.mcu_rows = rows;
+                changed = true;
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => break,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 // Every worker went away; nothing more will stream.
@@ -239,6 +278,7 @@ fn drain(app: &mut App) {
     // half a fact as if it were whole.
     if app.finished_sites > 0 && app.finished_sites >= app.total_sites && !app.journal_written {
         app.journal_written = true;
+        changed = true;
         let (pass, ran) = app.yield_stats();
         app.status = format!("run complete — {pass}/{ran} sites passed");
         // Persist what the console showed: the buffered journal is the sim
@@ -247,7 +287,10 @@ fn drain(app: &mut App) {
             app.status = format!("run complete, but journal write failed: {e}");
         }
     }
-    check_mcu_reload(app);
+    if check_mcu_reload(app) {
+        changed = true;
+    }
+    changed
 }
 
 // ------------------------------------------------------------------ MCU links
@@ -584,8 +627,15 @@ fn event_loop(
     recipe: &IrRecipe,
 ) -> Result<()> {
     loop {
-        drain(app);
-        terminal.draw(|f| draw::frame(app, f)).map_err(io_err)?;
+        if drain(app) {
+            app.dirty = true;
+        }
+        // Draw only when something changed — input, streamed data, resize.
+        // An idle console does not rebuild frames on an unconditional tick.
+        if app.dirty {
+            terminal.draw(|f| draw::frame(app, f)).map_err(io_err)?;
+            app.dirty = false;
+        }
 
         // A short poll keeps the UI responsive while events stream in.
         if !event::poll(Duration::from_millis(50)).map_err(io_err)? {
@@ -593,6 +643,11 @@ fn event_loop(
         }
         match event::read().map_err(io_err)? {
             Event::Mouse(m) => {
+                // Help modal, detail overlay, and health/trace overlays trap
+                // focus: a click must not land on the panes hidden behind them.
+                if app.help || app.detail_open || app.health_open || app.trace_open {
+                    continue;
+                }
                 use crossterm::event::MouseEventKind;
                 match m.kind {
                     // A click only counts where the last frame actually drew
@@ -614,17 +669,16 @@ fn event_loop(
                         }
                     }
                     MouseEventKind::ScrollUp => match app.view {
-                        View::Dashboard => app.selected = app.selected.saturating_sub(1),
+                        View::Dashboard => app.move_selection(-1),
                         _ => app.scroll = app.scroll.saturating_sub(3),
                     },
                     MouseEventKind::ScrollDown => match app.view {
-                        View::Dashboard => {
-                            app.selected = (app.selected + 1).min(app.sites.len() - 1)
-                        }
+                        View::Dashboard => app.move_selection(1),
                         _ => app.scroll = app.scroll.saturating_add(3),
                     },
                     _ => {}
                 }
+                app.dirty = true;
             }
             Event::Key(key) => {
                 if key.kind == KeyEventKind::Release {
@@ -632,24 +686,126 @@ fn event_loop(
                 }
                 // Vim is the keymap: h/l move across panes, j/k through rows
                 // and lines, gg/G to the ends, d/u half-pages, v/Esc visual
-                // mode. Any other key cancels a pending `g`, exactly like vim
-                // resolving an incomplete mapping.
-                app.pending_g = false;
+                // mode. Any key *except* `g` cancels a pending `g`, exactly
+                // like vim resolving an incomplete mapping — clearing on `g`
+                // too would make `gg` impossible to ever complete.
+                if key.code != KeyCode::Char('g') {
+                    app.pending_g = false;
+                }
+                app.dirty = true;
 
-                // Esc is the UI escape hatch, never "quit": close help, then
-                // leave visual mode. `q` remains the only quit.
-                if key.code == KeyCode::Esc && app.help {
-                    app.help = false;
+                // Filter mode (`/`): every key is filter text, including `q`
+                // and Esc — a filter being typed is never a command. Enter
+                // commits, Esc clears, Backspace deletes. Display-only: this
+                // never changes data or machine state.
+                if app.filtering {
+                    match key.code {
+                        KeyCode::Esc => {
+                            app.filtering = false;
+                            app.filter.clear();
+                            app.status = String::from("filter cleared");
+                        }
+                        KeyCode::Enter => {
+                            app.filtering = false;
+                            let vis = app.visible_sites();
+                            // Keep the selection on a row the filter left visible.
+                            if !vis.is_empty() && !vis.contains(&app.selected) {
+                                app.selected = vis[0];
+                            }
+                            app.status = if app.filter.is_empty() {
+                                String::from("filter cleared")
+                            } else {
+                                format!("filter '{}' — {} site(s) shown", app.filter, vis.len())
+                            };
+                        }
+                        KeyCode::Backspace => {
+                            app.filter.pop();
+                        }
+                        KeyCode::Char(c) => app.filter.push(c),
+                        _ => {}
+                    }
                     continue;
                 }
 
-                // Visual mode: j/k extend the selection, y yanks it, v/Esc
-                // return to normal. Any other key drops out of visual and
+                // Health/trace overlays trap focus: scroll keys navigate the
+                // overlay, Esc/F2/F3 close it, everything else is swallowed so
+                // navigation cannot run behind it.
+                if app.health_open || app.trace_open {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::F(2) | KeyCode::F(3) => {
+                            app.health_open = false;
+                            app.trace_open = false;
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            app.scroll = app.scroll.saturating_add(1)
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            app.scroll = app.scroll.saturating_sub(1)
+                        }
+                        KeyCode::Char('d') => app.scroll = app.scroll.saturating_add(10),
+                        KeyCode::Char('u') => app.scroll = app.scroll.saturating_sub(10),
+                        KeyCode::Char('g') => {
+                            if app.pending_g {
+                                app.scroll = 0;
+                            } else {
+                                app.pending_g = true;
+                            }
+                        }
+                        KeyCode::Char('G') => app.scroll = u16::MAX,
+                        KeyCode::Char('f') => app.follow = !app.follow,
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // Esc is the UI escape hatch, never "quit": one press takes
+                // the innermost step that applies — close help, then the
+                // detail overlay, then leave visual mode. `q` remains the
+                // only quit.
+                if key.code == KeyCode::Esc {
+                    if app.help {
+                        app.help = false;
+                    } else if app.detail_open {
+                        app.detail_open = false;
+                    } else if app.visual {
+                        app.visual = false;
+                        app.status = String::from("normal mode");
+                    }
+                    continue;
+                }
+
+                // Quit: q, or Ctrl+C. While a run is in flight the first
+                // press only arms — the journal is written when the run
+                // finishes, so quitting now would lose it; the second press
+                // within the same state confirms.
+                if is_quit_key(&key) {
+                    if app.running() && !app.quit_armed {
+                        app.quit_armed = true;
+                        app.status = String::from(
+                            "a run is in flight — press q again to quit (the journal would not be written)",
+                        );
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+
+                // The detail overlay traps focus: Enter closes it, every
+                // other key is swallowed so navigation cannot run behind it.
+                if app.detail_open {
+                    if key.code == KeyCode::Enter {
+                        app.detail_open = false;
+                    }
+                    continue;
+                }
+
+                // Visual mode: j/k extend the selection, y yanks it, v
+                // returns to normal. Any other key drops out of visual and
                 // falls through to the normal keymap (vim would error; a
                 // status line is friendlier than a stuck mode).
-                if app.visual && !app.help {
+                if app.visual {
                     match key.code {
-                        KeyCode::Esc | KeyCode::Char('v') => {
+                        KeyCode::Char('v') => {
                             app.visual = false;
                             app.status = String::from("normal mode");
                             continue;
@@ -674,8 +830,33 @@ fn event_loop(
                 }
 
                 match key.code {
-                    KeyCode::Char('q') => break,
                     KeyCode::Char('?') | KeyCode::F(1) => app.help = !app.help,
+                    // Station health (F2) and engineering trace (F3) overlays
+                    // (Rev5 §4). Opening one closes the others so only a single
+                    // modal is ever up.
+                    KeyCode::F(2) => {
+                        app.health_open = true;
+                        app.help = false;
+                        app.detail_open = false;
+                        app.trace_open = false;
+                        app.status = String::from("station health — F2/Esc close");
+                    }
+                    KeyCode::F(3) => {
+                        app.trace_open = true;
+                        app.help = false;
+                        app.detail_open = false;
+                        app.health_open = false;
+                        app.status = String::from("engineering trace — F3/Esc close, j/k scroll");
+                    }
+                    // Digits jump straight to a pane — the keyboard form of
+                    // the clickable tab strip.
+                    KeyCode::Char(c) if ('1'..='6').contains(&c) => {
+                        if let Some(v) = View::ALL.get((c as u8 - b'1') as usize) {
+                            app.view = *v;
+                            app.scroll = 0;
+                            app.detail_open = false;
+                        }
+                    }
                     KeyCode::Char('h')
                     | KeyCode::Char('l')
                     | KeyCode::Char('m')
@@ -710,14 +891,23 @@ fn event_loop(
                                 String::from("visual mode needs a list pane (Events/UART/Result)")
                         }
                     },
-                    KeyCode::Char('j') | KeyCode::Down => match app.view {
-                        View::Dashboard => {
-                            app.selected = (app.selected + 1).min(app.sites.len() - 1)
+                    // Detail-on-drill: when the dashboard's detail pane is
+                    // folded away (narrow terminal), Enter opens it.
+                    KeyCode::Enter if app.view == View::Dashboard => {
+                        let folded = terminal
+                            .size()
+                            .map(|s| s.width < state::DETAIL_FOLD_WIDTH)
+                            .unwrap_or(false);
+                        if folded {
+                            app.detail_open = true;
                         }
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => match app.view {
+                        View::Dashboard => app.move_selection(1),
                         _ => app.scroll = app.scroll.saturating_add(1),
                     },
                     KeyCode::Char('k') | KeyCode::Up => match app.view {
-                        View::Dashboard => app.selected = app.selected.saturating_sub(1),
+                        View::Dashboard => app.move_selection(-1),
                         _ => app.scroll = app.scroll.saturating_sub(1),
                     },
                     KeyCode::Char('d') => app.scroll = app.scroll.saturating_add(10),
@@ -731,18 +921,60 @@ fn event_loop(
                     }
                     KeyCode::Char('G') => app.scroll = u16::MAX,
                     KeyCode::Char('f') => app.follow = !app.follow,
-                    KeyCode::Char('r') if !app.running() => start_run(app, recipe),
+                    KeyCode::Char('r') if !app.running() => {
+                        // Inhibit starting a run on a terminal too small to
+                        // monitor it: a run you cannot watch is a run you cannot
+                        // abort safely, so the console refuses to start one.
+                        let size_ok = terminal
+                            .size()
+                            .map(|s| s.width >= state::MIN_WIDTH && s.height >= state::MIN_HEIGHT)
+                            .unwrap_or(true);
+                        if size_ok {
+                            start_run(app, recipe);
+                        } else {
+                            app.status = String::from(
+                                "terminal too small to monitor a run — enlarge it (min 60x12)",
+                            );
+                        }
+                    }
                     KeyCode::Char('s') if !app.running() => app.cycle_scenario(),
                     KeyCode::Char('x') if !app.running() => app.reset(),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    // Abort: stop the run in flight. Distinct from quit — the
+                    // journal is still written; the run just stops between
+                    // steps. Only meaningful while a run is going.
+                    KeyCode::Char('A') if app.running() => {
+                        app.abort_token.cancel();
+                        app.status = String::from(
+                            "abort requested — the run stops at the next step boundary",
+                        );
+                    }
+                    // Filter (display-only): narrow the site table to rows
+                    // matching what is typed. Never changes data or state.
+                    KeyCode::Char('/') if !app.help && !app.detail_open => {
+                        app.filtering = true;
+                        app.status = String::from(
+                            "filter: type to narrow sites — Enter applies, Esc clears",
+                        );
+                    }
                     _ => {}
                 }
             }
-            Event::Resize(_, _) => {}
+            Event::Resize(_, _) => {
+                // Layout derives from the frame area every draw; a resize
+                // just marks the next frame dirty.
+                app.dirty = true;
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// The quit keys: `q`, and Ctrl+C (raw mode delivers it as a key event).
+fn is_quit_key(key: &crossterm::event::KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('q'))
+        || (key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL))
 }
 
 fn io_err(e: std::io::Error) -> bpic_domain::Error {

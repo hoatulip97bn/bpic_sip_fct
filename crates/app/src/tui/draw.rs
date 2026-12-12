@@ -2,16 +2,21 @@
 //!
 //! Colour is never the only signal — every state also carries its word
 //! (`RUNNING`, `DONE`, `FAULT`, ...), the same rule `bpic-ui` holds itself to.
+//!
+//! Layout rules (skill: responsive design): panes fold away below their
+//! minimum instead of shrinking; the dashboard keeps its load-bearing columns
+//! (SITE/PHASE/STATE/STEP) and drops the rest as width runs out; below the
+//! floor the console says it is too small instead of drawing a broken frame.
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
     Frame,
 };
 
-use super::state::{App, Phase, View};
+use super::state::{self, App, Phase, View};
 
 pub fn frame(app: &mut App, f: &mut Frame) {
     // Hit regions belong to this frame only: clear first, so a click can never
@@ -19,13 +24,19 @@ pub fn frame(app: &mut App, f: &mut Frame) {
     app.hit.tabs.clear();
     app.hit.site_rows.clear();
 
+    let size = f.area();
+    if size.width < state::MIN_WIDTH || size.height < state::MIN_HEIGHT {
+        draw_too_small(f, size);
+        return;
+    }
+
     let chunks = Layout::vertical([
-        Constraint::Length(3), // header
-        Constraint::Length(1), // pane tabs (clickable)
-        Constraint::Min(4),    // body
-        Constraint::Length(1), // status bar
+        Constraint::Length(2), // header: identity + health (Rev5 §4)
+        Constraint::Length(1), // pane tabs (clickable; digits 1-6)
+        Constraint::Min(3),    // body
+        Constraint::Length(2), // footer: yield/alerts + status/hints
     ])
-    .split(f.area());
+    .split(size);
 
     draw_header(app, f, chunks[0]);
     draw_tabs(app, f, chunks[1]);
@@ -37,10 +48,16 @@ pub fn frame(app: &mut App, f: &mut Frame) {
         View::Recipe => draw_recipe(app, f, chunks[2]),
         View::Mcu => draw_mcu(app, f, chunks[2]),
     }
-    draw_status(app, f, chunks[3]);
+    draw_footer(app, f, chunks[3]);
 
     if app.help {
         draw_help(f);
+    } else if app.health_open {
+        draw_health_overlay(app, f, size);
+    } else if app.trace_open {
+        draw_trace_overlay(app, f, size);
+    } else if app.detail_open && app.view == View::Dashboard {
+        draw_detail_overlay(app, f, size);
     }
 }
 
@@ -67,23 +84,23 @@ pub fn visual_range(app: &App) -> Option<(usize, usize)> {
     Some((a, b))
 }
 
-/// The clickable pane strip. The recorded rects are what a mouse click is
-/// tested against — the visual and the hit target can never drift apart.
+/// The clickable pane strip: short label + jump digit, no decoration. The
+/// recorded rects are what a mouse click is tested against — the visual and
+/// the hit target can never drift apart.
+const TAB_LABELS: [&str; 6] = ["SITES", "EVENTS", "UART", "RESULT", "RECIPE", "MCU"];
+
 fn draw_tabs(app: &mut App, f: &mut Frame, area: Rect) {
     app.hit.tabs_y = area.y;
-    let mut spans: Vec<Span> = vec![Span::styled(
-        " panes ",
-        Style::default().fg(Color::DarkGray),
-    )];
-    let mut x = area.x + 7; // " panes " is 7 cells
+    let mut spans: Vec<Span> = Vec::new();
+    let mut x = area.x;
     for (i, v) in View::ALL.iter().enumerate() {
-        let label = format!("{}{}{}", i + 1, ':', v.title());
+        let label = format!("{}:{} ", i + 1, TAB_LABELS[i]);
         let style = if *v == app.view {
             Style::default().fg(Color::Black).bg(Color::Cyan).bold()
         } else {
             Style::default().fg(Color::Cyan)
         };
-        let span = Span::styled(format!(" {label} "), style);
+        let span = Span::styled(label, style);
         let w = span.width() as u16;
         app.hit.tabs.push((x, x + w, *v));
         x += w;
@@ -100,132 +117,297 @@ fn phase_style(p: Phase) -> Style {
             .add_modifier(Modifier::BOLD),
         Phase::Done => Style::default().fg(Color::Green),
         Phase::Fault => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        // Aborted is an operator action, not a danger and not a success: it
+        // gets its own colour so it never reads as either.
+        Phase::Aborted => Style::default()
+            .fg(Color::Magenta)
+            .add_modifier(Modifier::BOLD),
     }
 }
 
+/// Two lines, no border: the terminal edge already frames the app, and the
+/// tab strip below separates header from body.
+///
+/// Line 1 is the operating identity Rev5 §4 reserves the header for: mode
+/// (SIM), and safety/handler/MES health — each a *word*, never colour alone.
+/// Line 2 is the run context (lot/route/operator, run id, scenario, recipe).
+/// Health is derived from recorded facts, never asserted: `safety` reflects
+/// whether any site faulted; `handler` is SIM because the handler is
+/// simulated; `mes` is absent because SIM ships no MES client.
 fn draw_header(app: &App, f: &mut Frame, area: Rect) {
-    let (pass, ran) = app.yield_stats();
+    let faulted = app.sites.iter().any(|s| s.phase == Phase::Fault);
+    let (safety, safety_color) = if faulted {
+        ("FAULT", Color::Red)
+    } else {
+        ("OK", Color::Green)
+    };
     let online = app.mcu_rows.iter().filter(|r| r.state == "ONLINE").count();
-    let mode = if app.running() { "RUNNING" } else { "IDLE" };
     let mcu_part = if app.mcu_rows.is_empty() {
         String::new()
     } else {
-        format!("   mcu {online}/{}", app.mcu_rows.len())
+        format!("  ·  mcu {online}/{}", app.mcu_rows.len())
     };
-    let header = Paragraph::new(Line::from(vec![
+    let top = Line::from(vec![
         Span::styled(
             " BPIC ",
             Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
         ),
-        Span::raw(" station console   "),
         Span::styled(
-            format!("profile={}", app.profile),
-            Style::default().fg(Color::Cyan),
+            " SIM ",
+            Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
         ),
-        Span::raw("   mode="),
-        Span::styled("SIM", Style::default().fg(Color::Blue).bold()),
-        Span::raw("   run="),
-        Span::raw(app.run_id.clone()),
-        Span::raw("   scenario="),
+        Span::raw("  safety:"),
         Span::styled(
-            app.scenario_name.clone(),
-            Style::default().fg(Color::Magenta),
+            safety,
+            Style::default().fg(safety_color).add_modifier(Modifier::BOLD),
         ),
-        Span::raw("   "),
-        Span::styled(
-            mode,
-            phase_style(if app.running() {
-                Phase::Running
-            } else {
-                Phase::Idle
-            }),
+        Span::raw("  handler:SIM  mes:—"),
+        Span::styled(mcu_part, Style::default().fg(Color::DarkGray)),
+    ]);
+    let recipe_id = app.recipe.as_ref().map(|r| r.id.as_str()).unwrap_or("—");
+    let bottom = Line::from(Span::styled(
+        format!(
+            "  lot:{}  route:{}  op:{}  ·  profile:{}  ·  run {}  ·  scenario {}  ·  recipe {}",
+            app.lot.as_deref().unwrap_or("—"),
+            app.route.as_deref().unwrap_or("—"),
+            app.operator.as_deref().unwrap_or("sim"),
+            app.profile,
+            app.run_id,
+            app.scenario_name,
+            recipe_id
         ),
-        Span::raw(format!("   yield {pass}/{ran}{mcu_part}")),
-    ]))
-    .block(Block::default().borders(Borders::ALL));
-    f.render_widget(header, area);
+        Style::default().fg(Color::DarkGray),
+    ));
+    f.render_widget(Paragraph::new(vec![top, bottom]), area);
+}
+
+/// Dashboard site-table columns: (header, width, priority). Priority 0 is
+/// mandatory and never hidden (Rev5: `site` and `state` are mandatory); the
+/// rest fold from the right as width runs out. A hidden column's data stays
+/// one `Enter` away in the detail overlay, so folding de-emphasises — it never
+/// loses. Equal priority keeps declaration order (deterministic, plan G5).
+const SITE_COLS: &[(&str, u16, u8)] = &[
+    ("SITE", 5, 0),
+    ("STATE", 11, 0),
+    ("STEP", 13, 1),
+    ("ELAPSED", 7, 2),
+    ("LAST VAL", 9, 3),
+    ("FIRST FAIL", 12, 4),
+    ("DUT ID", 9, 5),
+    ("LL/UL", 9, 6),
+    ("BIN", 5, 7),
+    ("PHASE", 8, 8),
+    ("EVENTS", 6, 9),
+    ("NOTE", 20, 10),
+];
+
+/// One cell of a site row, by column index into [`SITE_COLS`]. Every value is
+/// a recorded fact or an honest `—`; nothing is invented to fill a column.
+fn site_cell(s: &state::SiteState, ci: usize) -> Cell<'_> {
+    match ci {
+        0 => Cell::from(format!("{}", s.site)),
+        1 => Cell::from(Span::styled(s.state_text.clone(), phase_style(s.phase))),
+        2 => Cell::from(s.current_step.clone().unwrap_or_else(|| "—".into())),
+        3 => Cell::from(match s.elapsed_ms() {
+            Some(ms) => format!("{:.1}s", ms as f64 / 1000.0),
+            None => "—".into(),
+        }),
+        4 => Cell::from(s.last_value_display()),
+        5 => Cell::from(s.first_failure.clone().unwrap_or_else(|| "—".into())),
+        6 => Cell::from(s.dut_id.clone().unwrap_or_else(|| "—".into())),
+        7 => Cell::from(match (&s.ll, &s.ul) {
+            (Some(l), Some(u)) => format!("{l}/{u}"),
+            _ => "—".into(),
+        }),
+        8 => Cell::from(match (&s.hbin, &s.sbin) {
+            (Some(h), Some(b)) => format!("{h}/{b}"),
+            _ => "—".into(),
+        }),
+        9 => Cell::from(Span::styled(s.phase.label(), phase_style(s.phase))),
+        10 => Cell::from(format!("{}", s.events.len())),
+        11 => Cell::from(ellipsize(s.reason.as_deref().unwrap_or(""), 19)),
+        _ => Cell::from(""),
+    }
+}
+
+/// Greedy column fit in priority order: mandatory columns (priority 0) always
+/// land; the rest land while they fit, and the first that does not ends the
+/// ladder. Deterministic — the same width always yields the same columns — and
+/// pinned by tests (plan G5). Returns column indices into [`SITE_COLS`], in
+/// display order.
+fn fit_columns(table_width: u16) -> Vec<usize> {
+    let mut shown = Vec::new();
+    let mut used = 0u16;
+    for (i, &(_, cw, pri)) in SITE_COLS.iter().enumerate() {
+        if pri == 0 || used + cw <= table_width {
+            shown.push(i);
+            used += cw;
+        } else {
+            break;
+        }
+    }
+    shown
 }
 
 fn draw_dashboard(app: &mut App, f: &mut Frame, area: Rect) {
-    let cols = Layout::horizontal([Constraint::Min(40), Constraint::Length(42)]).split(area);
+    let w = area.width;
+    let show_detail = w >= state::DETAIL_FOLD_WIDTH;
 
-    let header =
-        Row::new(["SITE", "PHASE", "STATE", "CURRENT STEP", "EVENTS", "NOTE"].map(Cell::from))
-            .style(Style::default().add_modifier(Modifier::REVERSED));
+    // Detail-on-drill: the side pane needs ~42 columns beside the table;
+    // below that it folds away and `Enter` opens it as an overlay.
+    let (table_area, detail_area) = if show_detail {
+        let cols = Layout::horizontal([Constraint::Min(40), Constraint::Length(42)]).split(area);
+        (cols[0], Some(cols[1]))
+    } else {
+        (area, None)
+    };
 
-    let rows: Vec<Row> = app
-        .sites
+    let visible = app.visible_sites();
+    let table_width = table_area.width.saturating_sub(2); // borders
+
+    // Greedy fit in priority order (plan G5); deterministic, pinned by tests.
+    let shown = fit_columns(table_width);
+
+    let mut constraints: Vec<Constraint> = Vec::new();
+    let mut header_cells: Vec<Cell> = Vec::new();
+    for &i in &shown {
+        let (h, cw, _) = SITE_COLS[i];
+        constraints.push(Constraint::Length(cw));
+        header_cells.push(Cell::from(h));
+    }
+    let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::REVERSED));
+
+    let rows: Vec<Row> = visible
         .iter()
-        .map(|s| {
-            let note = s.reason.as_deref().unwrap_or("");
-            Row::new(vec![
-                Cell::from(format!("{}", s.site)),
-                Cell::from(Span::styled(s.phase.label(), phase_style(s.phase))),
-                Cell::from(s.state_text.clone()),
-                Cell::from(s.current_step.clone().unwrap_or_else(|| "—".into())),
-                Cell::from(format!("{}", s.events.len())),
-                Cell::from(ellipsize(note, 30)),
-            ])
+        .map(|&si| {
+            let s = &app.sites[si];
+            Row::new(shown.iter().map(|&ci| site_cell(s, ci)).collect::<Vec<_>>())
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(5),
-            Constraint::Length(9),
-            Constraint::Length(13),
-            Constraint::Min(14),
-            Constraint::Length(7),
-            Constraint::Length(31),
-        ],
-    )
-    .header(header)
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-    .block(Block::default().title(" sites ").borders(Borders::ALL));
+    let title = if app.filter.is_empty() {
+        String::from(" sites ")
+    } else {
+        format!(
+            " sites — filter: {} — {}/{} sites ",
+            app.filter,
+            visible.len(),
+            app.sites.len()
+        )
+    };
+    let table = Table::new(rows, constraints)
+        .header(header)
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .block(Block::default().title(title).borders(Borders::ALL));
 
-    // Record where each site row landed: border(1) + table header(1) above the
-    // first row, one line per site.
-    app.hit.site_rows = (0..app.sites.len())
-        .map(|i| (cols[0].y + 2 + i as u16, i))
-        .collect();
+    // Record where each *visible* row landed — mapped back to its site index —
+    // but only while the table is unobstructed: a click behind the help modal,
+    // the detail overlay, or a health/trace overlay must not select a row the
+    // operator cannot see.
+    if !app.help && !app.detail_open && !app.health_open && !app.trace_open {
+        app.hit.site_rows = visible
+            .iter()
+            .enumerate()
+            .map(|(row, &si)| (table_area.y + 2 + row as u16, si))
+            .collect();
+    }
 
     let mut state = ratatui::widgets::TableState::default();
-    state.select(Some(app.selected));
-    f.render_stateful_widget(table, cols[0], &mut state);
+    if let Some(pos) = visible.iter().position(|&i| i == app.selected) {
+        state.select(Some(pos));
+    }
+    f.render_stateful_widget(table, table_area, &mut state);
 
-    // Right pane: the selected site at a glance — identity of the run, the
-    // verdict vocabulary, and the recorded reason. Text first, colour second.
+    if let Some(da) = detail_area {
+        f.render_widget(
+            Paragraph::new(site_detail_lines(app)).block(
+                Block::default()
+                    .title(" site detail ")
+                    .borders(Borders::ALL),
+            ),
+            da,
+        );
+    }
+}
+
+/// The selected site at a glance — identity of the run, the verdict
+/// vocabulary, and the recorded reason. Text first, colour second. Shared by
+/// the dashboard's side pane and the narrow-terminal overlay, so the two can
+/// never show different facts. This is also where a column folded away by
+/// width is recovered: every `SITE_COLS` value lives here.
+fn site_detail_lines(app: &App) -> Vec<Line<'static>> {
     let s = app.site();
     let verdict = s
         .summary
         .as_ref()
         .map(|sum| sum.render())
         .unwrap_or_else(|| vec![String::from("(no run yet)")]);
+    let elapsed = match s.elapsed_ms() {
+        Some(ms) => format!("{:.1} s", ms as f64 / 1000.0),
+        None => String::from("—"),
+    };
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
             format!(" site {} ", s.site),
             Style::default().fg(Color::Cyan).bold(),
         )),
-        Line::from(format!("phase: {}", s.phase.label())),
-        Line::from(format!("state: {}", s.state_text)),
+        Line::from(format!("phase     : {}", s.phase.label())),
+        Line::from(format!("state     : {}", s.state_text)),
+        Line::from(format!("dut       : {}", s.dut_id.as_deref().unwrap_or("—"))),
+        Line::from(format!("elapsed   : {elapsed}")),
+        Line::from(format!("last val  : {}", s.last_value_display())),
+        Line::from(format!(
+            "ll/ul     : {} / {}",
+            s.ll.as_deref().unwrap_or("—"),
+            s.ul.as_deref().unwrap_or("—")
+        )),
+        Line::from(format!(
+            "bin       : {} / {}",
+            s.hbin.as_deref().unwrap_or("—"),
+            s.sbin.as_deref().unwrap_or("—")
+        )),
+        Line::from(format!(
+            "first fail: {}",
+            s.first_failure.as_deref().unwrap_or("—")
+        )),
+        // Verdict and sort authorisation are separate facts (plan G3): a PASS
+        // verdict does not release a part to sort. Showing them on one line
+        // keeps the distinction visible exactly where someone might conflate
+        // them.
+        Line::from(format!(
+            "sort      : {}  (verdict: {})",
+            s.sort_state.label(),
+            s.summary
+                .as_ref()
+                .map(|sum| sum.verdict.tag())
+                .unwrap_or("—")
+        )),
     ];
     if let Some(r) = &s.reason {
         lines.push(Line::from(Span::styled(
-            format!("reason: {r}"),
+            format!("reason    : {r}"),
             Style::default().fg(Color::Red),
         )));
     }
     lines.push(Line::from(""));
     lines.extend(verdict.into_iter().map(Line::raw));
+    lines
+}
 
+/// The folded detail pane, opened as an overlay (Enter / Esc toggle it).
+fn draw_detail_overlay(app: &App, f: &mut Frame, area: Rect) {
+    let lines = site_detail_lines(app);
+    let h = (lines.len() as u16 + 4).clamp(6, area.height.saturating_sub(2));
+    let w = 64.min(area.width.saturating_sub(4));
+    let rect = centered(w, h, area);
+    f.render_widget(Clear, rect);
     f.render_widget(
         Paragraph::new(lines).block(
             Block::default()
-                .title(" site detail ")
+                .title(" site detail — Enter/Esc close ")
                 .borders(Borders::ALL),
         ),
-        cols[1],
+        rect,
     );
 }
 
@@ -236,12 +418,160 @@ fn event_lines(app: &App) -> Vec<String> {
         .collect()
 }
 
+/// Station health summary (F2 overlay, Rev5 §4): mode, safety/handler/MES,
+/// storage, MCU, profile — every line derived from a recorded fact, nothing
+/// asserted and nothing actuating.
+fn health_lines(app: &App) -> Vec<Line<'static>> {
+    let faulted = app.sites.iter().any(|s| s.phase == Phase::Fault);
+    let online = app.mcu_rows.iter().filter(|r| r.state == "ONLINE").count();
+    let journal = app
+        .journal_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "— (no run yet)".into());
+    vec![
+        Line::from(Span::styled(" station health ", Style::default().bold())),
+        Line::from(""),
+        Line::from(" mode     : SIM — production modes are unwired (plan §4)"),
+        Line::from(vec![
+            Span::raw(" safety   : "),
+            Span::styled(
+                if faulted { "FAULT" } else { "OK" },
+                Style::default()
+                    .fg(if faulted { Color::Red } else { Color::Green })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(if faulted {
+                " — a site faulted; safedown engaged"
+            } else {
+                " — no site faulted"
+            }),
+        ]),
+        Line::from(" handler  : SIM — simulated, no physical handler attached"),
+        Line::from(" mes      : — not connected in SIM"),
+        Line::from(format!(
+            " storage  : journal {} ({})",
+            journal,
+            if app.journal_written { "written" } else { "not written" }
+        )),
+        Line::from(format!(
+            " mcu      : {online}/{} devices online — pane 6 (m) for detail",
+            app.mcu_rows.len()
+        )),
+        Line::from(format!(" profile  : {}", app.profile)),
+        Line::from(format!(" run      : {}", app.run_id)),
+        Line::from(""),
+        Line::from(Span::styled(
+            " every value above is derived from recorded facts; nothing here",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(Span::styled(
+            " is asserted, and nothing here actuates hardware.",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]
+}
+
+/// The raw event journal (F3 overlay, Rev5 §4) — the audit view: every recorded
+/// fact with its envelope, in monotonic order. Complements the Events pane
+/// (the human view); this is what an engineer diagnoses from.
+fn trace_lines(app: &App) -> Vec<String> {
+    let events = app.all_events();
+    if events.is_empty() {
+        return vec![String::from(
+            "(no events recorded — press r to run, then F3 again)",
+        )];
+    }
+    let mut out = vec![format!(
+        "engineering trace — {} events, monotonic order (audit view)",
+        events.len()
+    )];
+    out.push(String::new());
+    for e in &events {
+        let jump = if e.clock_jump { " [CLOCK JUMP]" } else { "" };
+        let payload = e.payload.to_string();
+        // Ellipsize by display width so a huge payload cannot blow the row.
+        let payload = if payload.chars().count() > 64 {
+            format!("{}…", payload.chars().take(63).collect::<String>())
+        } else {
+            payload
+        };
+        out.push(format!(
+            "{:>9}  s{:<2} {:<14} {}{}  {}",
+            e.ts_mono_ms,
+            e.site,
+            format!("{:?}", e.kind),
+            e.event_id,
+            jump,
+            payload
+        ));
+    }
+    out
+}
+
+/// The health overlay: a centered box, fixed content (no scroll — it is short).
+fn draw_health_overlay(app: &App, f: &mut Frame, area: Rect) {
+    let lines = health_lines(app);
+    let h = (lines.len() as u16 + 4).clamp(8, area.height.saturating_sub(2));
+    let w = 74.min(area.width.saturating_sub(4));
+    let rect = centered(w, h, area);
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(" station health — F2/Esc close ")
+                .borders(Borders::ALL)
+                .style(Style::default().bg(Color::Black)),
+        ),
+        rect,
+    );
+}
+
+/// The trace overlay: a centered, scrollable box over the raw journal. It does
+/// not auto-follow — an inspection view you scroll back through is the point.
+fn draw_trace_overlay(app: &App, f: &mut Frame, area: Rect) {
+    let lines = trace_lines(app);
+    let total = lines.len();
+    let visible = area.height.saturating_sub(4) as usize;
+    let start = (app.scroll as usize).min(total.saturating_sub(1));
+    let end = (start + visible).min(total);
+    let window: Vec<Line> = lines[start..end].iter().map(|l| Line::from(l.clone())).collect();
+    let h = area.height.saturating_sub(4).max(8);
+    let w = 96.min(area.width.saturating_sub(4));
+    let rect = centered(w, h, area);
+    f.render_widget(Clear, rect);
+    let title = if total > visible {
+        format!(
+            " engineering trace {}-{} of {} — j/k scroll, Esc close ",
+            start + 1,
+            end,
+            total
+        )
+    } else {
+        String::from(" engineering trace — Esc close ")
+    };
+    f.render_widget(
+        Paragraph::new(window)
+            .block(Block::default().title(title).borders(Borders::ALL)),
+        rect,
+    );
+}
+
 fn result_lines(app: &App) -> Vec<String> {
     let mut out = Vec::new();
     for s in &app.sites {
         out.push(format!("── site {} ──────────────────────────", s.site));
         match &s.summary {
-            Some(sum) => out.extend(sum.render()),
+            Some(sum) => {
+                out.extend(sum.render());
+                // The summary's `result` line is the DUT verdict; this is the
+                // separate sort authorisation (plan G3) — a verdict alone never
+                // releases a part.
+                out.push(format!(
+                    "sort          : {} (verdict alone never releases)",
+                    s.sort_state.label()
+                ));
+            }
             None => out.push(String::from("(no run yet)")),
         }
         out.push(String::new());
@@ -282,7 +612,10 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect, lines: Vec<String>) {
         app.scroll = total.saturating_sub(visible) as u16;
     }
     let start = app.scroll as usize;
+    let end = (start + visible).min(total);
 
+    // The title says where you are in the list (line range, not a raw
+    // offset) and whether follow is holding it there.
     let title = if app.visual {
         let (a, b) = sel.unwrap_or((0, 0));
         format!(
@@ -292,13 +625,18 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect, lines: Vec<String>) {
             b,
             total
         )
+    } else if total == 0 {
+        format!(" {} — site {} — empty ", app.view.title(), app.site().site)
     } else {
+        let follow = if app.follow { " · FOLLOW" } else { "" };
         format!(
-            " {} — site {} (scroll {}/{}, f=follow) ",
+            " {} — site {} · {}-{} of {}{}",
             app.view.title(),
             app.site().site,
-            app.scroll,
-            total
+            start + 1,
+            end,
+            total,
+            follow
         )
     };
 
@@ -313,11 +651,18 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect, lines: Vec<String>) {
     );
 }
 
-/// The MCU liveness pane: one row per configured WIB/TIB link. This is the
-/// same probe the standalone `bpic-gui` runs (open the port, send the probe
-/// command, wait for `_done`) — the verdict words come from there, so the
-/// two surfaces can never disagree about what ONLINE means.
+/// The MCU liveness pane: one row per configured WIB/TIB link. The probe
+/// (open the port, send the probe command, wait for `_done`) lives in the
+/// `mcu` module and is the only definition of ONLINE, so this pane can never
+/// disagree with the journal about what ONLINE means.
+///
+/// Column ladder: EVIDENCE folds below 90 columns, LAST ONLINE below 72 —
+/// LABEL/PORT/STATE are the load-bearing columns.
 fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
+    let w = area.width;
+    let show_age = w >= state::MCU_AGE_FOLD_WIDTH;
+    let show_evidence = w >= state::MCU_EVIDENCE_FOLD_WIDTH;
+
     let online = app.mcu_rows.iter().filter(|r| r.state == "ONLINE").count();
     let title = format!(
         " MCU LINKS — {} online of {} — {} ",
@@ -326,8 +671,21 @@ fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
         app.mcu_cfg_path.display()
     );
 
-    let header = Row::new(["LABEL", "PORT", "STATE", "LAST ONLINE", "EVIDENCE"].map(Cell::from))
-        .style(Style::default().add_modifier(Modifier::REVERSED));
+    let mut constraints = vec![
+        Constraint::Length(16),
+        Constraint::Length(14),
+        Constraint::Length(12),
+    ];
+    let mut header_cells = vec![Cell::from("LABEL"), Cell::from("PORT"), Cell::from("STATE")];
+    if show_age {
+        constraints.push(Constraint::Length(14));
+        header_cells.push(Cell::from("LAST ONLINE"));
+    }
+    if show_evidence {
+        constraints.push(Constraint::Min(20));
+        header_cells.push(Cell::from("EVIDENCE"));
+    }
+    let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::REVERSED));
 
     let rows: Vec<Row> = app
         .mcu_rows
@@ -344,28 +702,24 @@ fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
                 Some(ms) => format!("{} s ago", ms / 1000),
                 None => String::from("never"),
             };
-            Row::new(vec![
+            let mut cells = vec![
                 Cell::from(m.label.clone()),
                 Cell::from(m.port.clone()),
                 Cell::from(Span::styled(m.state.clone(), style)),
-                Cell::from(age),
-                Cell::from(ellipsize(&m.detail, 46)),
-            ])
+            ];
+            if show_age {
+                cells.push(Cell::from(age));
+            }
+            if show_evidence {
+                cells.push(Cell::from(ellipsize(&m.detail, 46)));
+            }
+            Row::new(cells)
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(16),
-            Constraint::Length(14),
-            Constraint::Length(12),
-            Constraint::Length(14),
-            Constraint::Min(20),
-        ],
-    )
-    .header(header)
-    .block(Block::default().title(title).borders(Borders::ALL));
+    let table = Table::new(rows, constraints)
+        .header(header)
+        .block(Block::default().title(title).borders(Borders::ALL));
 
     if app.mcu_rows.is_empty() {
         f.render_widget(
@@ -393,7 +747,7 @@ fn draw_mcu(app: &App, f: &mut Frame, area: Rect) {
     }
 }
 
-fn draw_recipe(app: &mut App, f: &mut Frame, area: Rect) {
+fn draw_recipe(app: &App, f: &mut Frame, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     match &app.recipe {
         Some(recipe) => {
@@ -431,33 +785,175 @@ fn draw_recipe(app: &mut App, f: &mut Frame, area: Rect) {
     );
 }
 
+/// The two-line footer (Rev5 §4): yield with denominators and the oldest
+/// alert on top, the status message and key hints below.
+fn draw_footer(app: &App, f: &mut Frame, area: Rect) {
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
+    f.render_widget(Paragraph::new(yield_line(app)), rows[0]);
+    draw_status(app, f, rows[1]);
+}
+
+/// Footer line 1: yield with denominators + the oldest alert. Retest/final
+/// need FT1/RT1/RT2 lineage and uploads need an outbox — neither exists in
+/// SIM, so they read as absent, never as a misleading zero.
+fn yield_line(app: &App) -> Line<'static> {
+    let (pass, ran) = app.yield_stats();
+    let mut spans = vec![Span::styled(
+        format!(" tested {ran}"),
+        Style::default().fg(Color::Cyan),
+    )];
+    if ran > 0 {
+        let pct = pass as f64 / ran as f64 * 100.0;
+        spans.push(Span::raw(format!(
+            "  ·  first-pass {pass}/{ran} ({pct:.1}%)"
+        )));
+    } else {
+        spans.push(Span::raw("  ·  first-pass —"));
+    }
+    spans.push(Span::styled(
+        "  ·  retest —  ·  final —  ·  uploads —",
+        Style::default().fg(Color::DarkGray),
+    ));
+    match oldest_alert(app) {
+        Some(alert) => spans.push(Span::styled(
+            format!("  ·  alert: {alert}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        None => spans.push(Span::styled(
+            "  ·  no alerts",
+            Style::default().fg(Color::DarkGray),
+        )),
+    }
+    Line::from(spans)
+}
+
+/// The oldest recorded fault/hold — the alert an operator must not miss
+/// (Rev5 footer). Age is relative to the latest recorded event: the console
+/// keeps no clock of its own, and the journal's monotonic time is the
+/// reference everything else is measured against.
+fn oldest_alert(app: &App) -> Option<String> {
+    let now = app
+        .sites
+        .iter()
+        .filter_map(|s| s.last_ts_mono)
+        .max()
+        .unwrap_or(0);
+    let mut oldest: Option<(&state::SiteState, u64)> = None;
+    for s in &app.sites {
+        let held = s.phase == Phase::Fault || s.state_text.to_lowercase().contains("hold");
+        if held {
+            let ts = s.first_ts_mono.unwrap_or(0);
+            if oldest.map(|(_, t)| ts < t).unwrap_or(true) {
+                oldest = Some((s, ts));
+            }
+        }
+    }
+    oldest.map(|(s, ts)| {
+        let reason = s.reason.as_deref().unwrap_or("no reason recorded");
+        format!(
+            "site {} {} — {} ({}s ago)",
+            s.site,
+            s.state_text,
+            reason,
+            now.saturating_sub(ts) / 1000
+        )
+    })
+}
+
+/// Status message + key hints, or the filter prompt while `/` is typing. The
+/// hints are most-frequent-first and drop from the right (least frequent)
+/// until the line fits — `?:help` and `q:quit` are last, so a narrow terminal
+/// keeps the actions that matter and the status message is never pushed off.
 fn draw_status(app: &App, f: &mut Frame, area: Rect) {
-    let visual_prefix = if app.visual {
-        vec![Span::styled(
+    let mut spans = Vec::new();
+    let mut used = 0u16;
+    if app.visual {
+        let tag = Span::styled(
             " -- VISUAL -- ",
             Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
-        )]
-    } else {
-        vec![]
-    };
-    let keys = if app.visual {
-        "j/k:extend  y:yank  v/Esc:normal"
-    } else if app.running() {
-        "h/l:pane  j/k:site  ?:help  q:quit"
-    } else {
-        "r:run  s:scenario  x:reset  m:mcu  v:visual  h/l:pane  j/k:move  d/u:half-page  gg/G:ends  f:follow  ?:help  q:quit"
-    };
-    let mut spans = visual_prefix;
-    spans.push(Span::styled(
+        );
+        used += tag.width() as u16;
+        spans.push(tag);
+    }
+    let status = Span::styled(
         format!(" {} ", app.status),
         Style::default().fg(Color::Black).bg(Color::Gray),
-    ));
-    spans.push(Span::raw(format!("  {keys}")));
+    );
+    used += status.width() as u16;
+    spans.push(status);
+
+    if app.filtering {
+        // While typing a filter the prompt replaces the hints: navigation
+        // hints are not what someone mid-filter needs.
+        spans.push(Span::styled(
+            format!(" /{}\u{2588} ", app.filter),
+            Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+        ));
+        spans.push(Span::styled(
+            "  Enter:apply  Esc:clear",
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        let mut hints = String::new();
+        for h in hint_strings(app) {
+            let candidate = if hints.is_empty() {
+                h
+            } else {
+                format!("{hints}  {h}")
+            };
+            // Hints are ASCII, so char count is the display width.
+            if used + 2 + candidate.chars().count() as u16 > area.width {
+                break;
+            }
+            hints = candidate;
+        }
+        if !hints.is_empty() {
+            spans.push(Span::raw(format!("  {hints}")));
+        }
+    }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+/// Hint strings, most frequent action first (they are appended left to
+/// right; the right end is what a narrow terminal drops).
+fn hint_strings(app: &App) -> Vec<String> {
+    if app.visual {
+        return vec![
+            String::from("j/k:extend"),
+            String::from("y:yank"),
+            String::from("v/Esc:normal"),
+        ];
+    }
+    if app.running() {
+        return vec![
+            String::from("h/l:pane"),
+            String::from("j/k:site"),
+            String::from("A:abort"),
+            String::from("?:help"),
+            String::from("q:quit"),
+        ];
+    }
+    vec![
+        String::from("r:run"),
+        String::from("s:scenario"),
+        String::from("x:reset"),
+        String::from("/:filter"),
+        String::from("1-6:pane"),
+        String::from("h/l:pane"),
+        String::from("j/k:move"),
+        String::from("d/u:page"),
+        String::from("f:follow"),
+        String::from("v:visual"),
+        String::from("?:help"),
+        String::from("q:quit"),
+    ]
+}
+
 fn draw_help(f: &mut Frame) {
-    let area = centered(58, 20, f.area());
+    // Compact: fits a 24-row terminal with a row to spare — a help modal
+    // that does not fit is help nobody reads. Below the floor the whole frame
+    // is the too-small notice, so this only ever renders at ≥ MIN_HEIGHT.
+    let area = centered(66, 23, f.area());
     let body = vec![
         Line::from(Span::styled(
             " BPIC station console — keys ",
@@ -465,30 +961,28 @@ fn draw_help(f: &mut Frame) {
         )),
         Line::from(""),
         Line::from(" r        run the recipe on all sites (sim, streamed live)"),
-        Line::from(" s        cycle scenario (ok / missing-suffix / wrong-fixture /"),
-        Line::from("          partial-frame / uncalibrated)"),
-        Line::from(" x        reset the board (clears presentation, keeps journal)"),
+        Line::from(" s        cycle scenario        x   reset the board"),
+        Line::from(" A        abort in-flight run (its journal is still written)"),
+        Line::from(" /        filter sites (display only)     Esc  clear filter"),
+        Line::from(" 1-6      jump to pane          m   MCU links"),
+        Line::from(" h / l    pane left/right       j/k down / select site"),
+        Line::from(" d / u    half-page             gg/G top/bottom · f follow"),
+        Line::from(" Enter    site detail (when the pane is folded, < 100 cols)"),
+        Line::from(" F2       station health        F3  engineering trace (audit)"),
+        Line::from(" v        visual mode: j/k extend · y yank to clipboard"),
+        Line::from(" ?        this help             q / Ctrl+C  quit"),
+        Line::from(" Esc      close help/overlay, leave visual — never quits"),
+        Line::from(" mouse    click tabs/rows · wheel scrolls (Shift = text select)"),
         Line::from(""),
-        Line::from(" mouse    click pane tabs / site rows · wheel scrolls"),
-        Line::from(" h / l    pane left / right (incl. MCU LINKS)"),
-        Line::from(" j / k    select site / scroll down / up"),
-        Line::from(" m        jump to the MCU LINKS pane"),
-        Line::from(" d / u    half-page down / up"),
-        Line::from(" gg / G   top / bottom of the list"),
-        Line::from(" f        toggle follow (pin list to newest line)"),
-        Line::from(""),
-        Line::from(" v        visual mode: v/y start · j/k extend · y yank"),
-        Line::from("          (Events/UART/Result lines -> system clipboard)"),
-        Line::from(" Esc      close help / leave visual mode"),
-        Line::from(""),
-        Line::from(" ?        this help        q       quit"),
+        Line::from("(a run in flight needs a second quit press — its journal is"),
+        Line::from(" written when the run finishes)"),
         Line::from(""),
         Line::from(Span::styled(
             " Runs are SIM-only by design: production modes are unwired",
             Style::default(),
         )),
         Line::from(Span::styled(
-            " until preflight lands (plan §4). Events shown == journal events.",
+            " until preflight lands (plan §4); events shown == journal.",
             Style::default(),
         )),
     ];
@@ -501,6 +995,32 @@ fn draw_help(f: &mut Frame) {
                 .style(Style::default().bg(Color::Black)),
         ),
         area,
+    );
+}
+
+/// Below the floor: say so honestly, name the dimensions, keep the quit keys
+/// working (the event loop keeps running behind this frame).
+fn draw_too_small(f: &mut Frame, area: Rect) {
+    let body = vec![
+        Line::from(Span::styled("terminal too small", Style::default().bold())),
+        Line::from(format!(
+            "bpic needs at least {}x{} (now {}x{})",
+            state::MIN_WIDTH,
+            state::MIN_HEIGHT,
+            area.width,
+            area.height
+        )),
+        Line::from("resize the window — q or Ctrl+C still quits"),
+    ];
+    let rect = centered(52, 6, area);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(body).block(
+            Block::default()
+                .title(" bpic ")
+                .borders(Borders::ALL),
+        ),
+        rect,
     );
 }
 
@@ -521,5 +1041,122 @@ fn ellipsize(s: &str, max: usize) -> String {
     } else {
         let cut: String = s.chars().take(max.saturating_sub(1)).collect();
         format!("{cut}…")
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// Render one frame of the given app at `w`x`h` and return the buffer as
+    /// trimmed rows of text. A panic inside `frame` surfaces as a test failure.
+    fn render(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| frame(app, f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .map(|r| r.trim_end().to_string())
+            .collect()
+    }
+
+    /// Below the floor the console says so honestly instead of drawing a broken
+    /// frame (skill: responsive design), and it names the dimensions.
+    #[test]
+    fn below_the_floor_it_says_so() {
+        let mut app = App::new("R1", 4, "run-snap");
+        let text = render(&mut app, 40, 10).join("\n");
+        assert!(
+            text.contains("terminal too small"),
+            "expected the too-small notice, got:\n{text}"
+        );
+        assert!(
+            text.contains(&format!("{}x{}", state::MIN_WIDTH, state::MIN_HEIGHT)),
+            "the notice must name the minimum, got:\n{text}"
+        );
+    }
+
+    /// At and above the floor every pane renders, and the load-bearing columns
+    /// (SITE/STATE — priority 0) are always present. Rev5 §4 / plan G5: the
+    /// mandatory columns never fold away, whatever the width.
+    #[test]
+    fn renders_at_every_size_with_mandatory_columns() {
+        for &(w, h) in &[(60, 12), (80, 24), (120, 30), (160, 40)] {
+            let mut app = App::new("R1", 4, "run-snap");
+            let text = render(&mut app, w, h).join("\n");
+            assert!(
+                text.contains("SITE"),
+                "{w}x{h} lost the SITE column:\n{text}"
+            );
+            assert!(
+                text.contains("STATE"),
+                "{w}x{h} lost the STATE column:\n{text}"
+            );
+            assert!(
+                !text.contains("terminal too small"),
+                "{w}x{h} is above the floor but reported too small"
+            );
+        }
+    }
+
+    /// Rendering is a pure function of (app, size): the same inputs produce the
+    /// same frame. Pins that the column fold is deterministic — no hidden
+    /// ordering, no wall clock, no randomness (plan G5).
+    #[test]
+    fn rendering_is_deterministic() {
+        for &(w, h) in &[(80, 24), (120, 30), (160, 40)] {
+            let mut a = App::new("R1", 4, "run-snap");
+            let mut b = App::new("R1", 4, "run-snap");
+            assert_eq!(
+                render(&mut a, w, h),
+                render(&mut b, w, h),
+                "{w}x{h} frame drifted between two identical apps"
+            );
+        }
+    }
+
+    /// The greedy column ladder (plan G5): mandatory columns always land, the
+    /// shown set is always a declaration-order prefix (the first column that
+    /// does not fit ends the ladder — nothing is skipped over), and it grows
+    /// monotonically with width. Pinning this stops an accidental reorder from
+    /// silently changing which columns fold first.
+    #[test]
+    fn column_fold_is_a_deterministic_prefix() {
+        // Zero width: only the mandatory (priority 0) columns survive.
+        let mandatory: Vec<usize> = SITE_COLS
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, _, pri))| pri == 0)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(fit_columns(0), mandatory, "mandatory columns must always land");
+
+        // A very wide table shows every column, in declaration order.
+        let all: Vec<usize> = (0..SITE_COLS.len()).collect();
+        assert_eq!(fit_columns(10_000), all, "a wide table must show every column");
+
+        // Monotonic + prefix: widening never removes a column, and the shown
+        // set is always a prefix of the declaration order.
+        let mut prev = 0usize;
+        for width in 0..200u16 {
+            let shown = fit_columns(width);
+            assert!(shown.len() >= prev, "width {width}: widening removed a column");
+            assert_eq!(
+                shown,
+                (0..shown.len()).collect::<Vec<_>>(),
+                "width {width}: shown columns are not a declaration-order prefix"
+            );
+            prev = shown.len();
+        }
+
+        // The lowest-priority column (NOTE) is the first to fold: present when
+        // wide enough, absent when narrow.
+        let last = SITE_COLS.len() - 1;
+        assert!(fit_columns(200).contains(&last), "NOTE should show when wide");
+        assert!(!fit_columns(20).contains(&last), "NOTE should fold when narrow");
     }
 }

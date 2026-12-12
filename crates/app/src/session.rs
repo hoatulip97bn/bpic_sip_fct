@@ -77,6 +77,11 @@ pub fn negotiate_sdk() -> Result<bpic_plugin_host::SdkVersion> {
 /// caller's `run_id`/`attempt_id`/`site`, and every event is mirrored to `tx`
 /// as it is recorded. The journal content rules are identical — the stream is
 /// an additive tap, never a second source of truth.
+// Eight parameters, but they are the run's whole contract: the plan, the
+// scenario, the expected identity, the run stamp, the event tap, and the
+// cancellation handle. Bundling any of them into a struct would hide a fact
+// the caller must supply explicitly.
+#[allow(clippy::too_many_arguments)]
 pub fn run_recipe_live(
     recipe: &IrRecipe,
     scenario: Scenario,
@@ -85,6 +90,7 @@ pub fn run_recipe_live(
     attempt_id: &str,
     site: u16,
     tx: std::sync::mpsc::Sender<bpic_domain::event::RunEvent>,
+    cancel: &step::AbortToken,
 ) -> Result<(Vec<bpic_domain::event::RunEvent>, State)> {
     let negotiated = negotiate_sdk()?;
     let mut sm = StationStateMachine::new();
@@ -114,7 +120,30 @@ pub fn run_recipe_live(
         session: SimCygSession::new(scenario),
         expected_sn,
     };
-    let result = step::execute(&plan, &mut backend, &mut sink, None)?;
+    let mut abort_gate = step::AbortGate::new(cancel.clone());
+    let result = step::execute(&plan, &mut backend, &mut sink, Some(&mut abort_gate))?;
+
+    // An operator abort is its own disposition, not a flow failure: the station
+    // goes to Abort (the state machine's explicit branch), safes down, and the
+    // journal names the operator as the reason. It must never read as a quiet
+    // pass, nor be folded into a fault hold that implies something broke.
+    if cancel.is_cancelled() {
+        sm.transition(State::Abort)?;
+        sink.emit(
+            site,
+            EventKind::StationState,
+            serde_json::json!({"state": format!("{:?}", sm.state()), "reason": "aborted by operator"}),
+        )?;
+        sm.transition(State::SafeDown)?;
+        sink.emit(site, EventKind::SafeDown, serde_json::json!({}))?;
+        sm.transition(State::ResultDurable)?;
+        sink.emit(
+            site,
+            EventKind::RunFinished,
+            serde_json::json!({"final_state": format!("{:?}", sm.state()), "aborted": true}),
+        )?;
+        return Ok((sink.events().to_vec(), sm.state()));
+    }
 
     // Same disposition rules as the headless run; the state events carry the
     // site stamp too, so a console can colour each site by its own outcome.
