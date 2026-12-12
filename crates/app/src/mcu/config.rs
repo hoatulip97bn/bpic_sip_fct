@@ -41,6 +41,13 @@ pub struct DeviceSec {
     pub poll_interval_ms: u64,
     /// Per-MCU wait for the `_done` marker, in milliseconds.
     pub probe_timeout_ms: u64,
+    /// How many TIBs sit behind the WIB on this station, as *declared* by
+    /// whoever wired the fixture. 0 = not declared. This is a stated station
+    /// fact the console displays (F2 health, F4 settings) — it never probes
+    /// per-TIB state, because reaching an individual TIB through the WIB has
+    /// no verified frame yet (see the module docs and
+    /// `docs/BPIC_CYG_Wire_Audit_and_Transports.md`).
+    pub tib_count: u32,
 }
 
 impl Default for DeviceSec {
@@ -49,6 +56,7 @@ impl Default for DeviceSec {
             name: "BPIC WIB station".to_string(),
             poll_interval_ms: 1_000,
             probe_timeout_ms: 500,
+            tib_count: 0,
         }
     }
 }
@@ -83,6 +91,24 @@ pub struct McuEntry {
     /// `tt_*` commands are LF-terminated per the CYG contract.
     #[serde(default = "default_probe_cmd")]
     pub probe_cmd: String,
+}
+
+impl Default for McuEntry {
+    /// The defaults the serde attributes give a missing field — so a link
+    /// added from the settings screen (`F4`) starts as an empty serial
+    /// entry: `save` refuses it until its endpoint is filled in, which is
+    /// exactly the honest order (never guess a port, never write a half
+    /// config).
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            port: String::new(),
+            transport: default_transport(),
+            address: String::new(),
+            baud: default_baud(),
+            probe_cmd: default_probe_cmd(),
+        }
+    }
 }
 
 fn default_baud() -> u32 {
@@ -198,6 +224,9 @@ pub const SAMPLE_CONFIG: &str = r#"# bpic station console — MCU device configu
 name = "BPIC WIB station"
 poll_interval_ms = 1000   # full sweep cadence
 probe_timeout_ms = 500    # per-MCU wait for '_done'
+# tib_count = 4           # declared TIBs behind the WIB (0 = not declared).
+                          # A stated fact for operators — the console never
+                          # probes per-TIB state. Editable in the console (F4).
 
 # The WIB itself on the PC's COM3 (frame verified 2026-12-11 @ 230400 8N1):
 [[mcu]]
@@ -229,6 +258,50 @@ pub fn load(path: &Path) -> Result<DeviceConfig, String> {
         entry.validate(i)?;
     }
     Ok(cfg)
+}
+
+/// Parse without validating entries. The settings screen (`F4`) opens its
+/// draft with this, so a config that is syntactically fine but semantically
+/// broken (unknown transport, missing endpoint) can still be opened and
+/// repaired in the console. `save` re-validates before writing, so the
+/// broken state never reaches the poller.
+pub fn load_draft(path: &Path) -> Result<DeviceConfig, String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    toml::from_str(&text).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))
+}
+
+/// Header kept on every file the console writes from the settings screen.
+/// A saved config loses the comments a hand-written file may have carried,
+/// so the file itself must keep stating the station wiring — a config that
+/// can be misread as "one port per TIB" is worse than no config.
+const SAVE_HEADER: &str = r#"# bpic station console — MCU device configuration.
+# Written by the console's settings screen (F4); safe to hand-edit too —
+# the console hot-reloads whatever is on disk.
+#
+# Station wiring: software -> PC -> COM3 -> one WIB -> many TIBs. Each
+# [[mcu]] entry is ONE link the PC owns; TIBs sit behind the WIB and get no
+# entries (reaching an individual TIB through the WIB stays unscripted until
+# verified frames exist). [device] tib_count declares how many TIBs are
+# behind the WIB — a stated fact for operators, never probed.
+#
+# transport = "serial" (a COM port on this PC) or "tcp" (a LAN/IP endpoint,
+# ip:port); the wire bytes are identical either way. A link counts as ONLINE
+# when its probe reply contains '_done' (the CYG contract marker).
+"#;
+
+/// Write the config from the settings screen: validate every entry first,
+/// then write header + serialized body. A refused save writes *nothing* —
+/// the same contract a refused run follows (no partial artifacts on disk),
+/// and the poller only ever hot-reloads a config that fully validates.
+pub fn save(path: &Path, cfg: &DeviceConfig) -> Result<(), String> {
+    for (i, entry) in cfg.mcu.iter().enumerate() {
+        entry.validate(i)?;
+    }
+    let body =
+        toml::to_string_pretty(cfg).map_err(|e| format!("cannot serialize config: {e}"))?;
+    fs::write(path, format!("{SAVE_HEADER}\n{body}"))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Load the config, creating the sample file when it does not exist yet.
@@ -377,6 +450,95 @@ address = "192.168.1.10:7000"
         fs::write(&path, "this is not = = toml").unwrap();
         let err = load(&path).unwrap_err();
         assert!(err.contains("invalid TOML"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tib_count_defaults_to_zero_and_parses_when_declared() {
+        // 0 = not declared: an old config file (no [device] section at all)
+        // must still load, and the console must be able to say "not declared"
+        // rather than inventing a count.
+        let cfg: DeviceConfig = toml::from_str("[[mcu]]\nport = \"COM3\"\n").unwrap();
+        assert_eq!(cfg.device.tib_count, 0);
+        let cfg: DeviceConfig = toml::from_str(
+            "[device]\ntib_count = 4\n[[mcu]]\nport = \"COM3\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.device.tib_count, 4);
+    }
+
+    #[test]
+    fn save_round_trips_and_keeps_the_topology_header() {
+        let dir = std::env::temp_dir().join("bpic_mcu_cfg_test_save");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcu_devices.toml");
+
+        let mut cfg: DeviceConfig = toml::from_str(SAMPLE_CONFIG).unwrap();
+        cfg.device.tib_count = 6;
+        cfg.mcu.push(McuEntry {
+            label: "WIB-LAN".into(),
+            transport: "tcp".into(),
+            address: "192.168.1.10:7000".into(),
+            ..McuEntry::default()
+        });
+        save(&path, &cfg).expect("a valid config saves");
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("one WIB -> many TIBs"),
+            "a saved file must keep stating the wiring: {text}"
+        );
+        // The reloaded config is the draft, field for field — saving from
+        // the settings screen must not silently drop anything.
+        let reloaded = load(&path).unwrap();
+        assert_eq!(reloaded.device.tib_count, 6);
+        assert_eq!(reloaded.count(), 2);
+        assert_eq!(reloaded.mcu[1].link_ref(), "tcp://192.168.1.10:7000");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_save_writes_nothing() {
+        let dir = std::env::temp_dir().join("bpic_mcu_cfg_test_refused");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcu_devices.toml");
+        fs::write(&path, "original content").unwrap();
+
+        // serial with no port: validate() refuses, so the file on disk must
+        // be untouched — a refused save creates no (partial) file.
+        let cfg = DeviceConfig {
+            mcu: vec![McuEntry::default()],
+            ..DeviceConfig::default()
+        };
+        let err = save(&path, &cfg).unwrap_err();
+        assert!(err.contains("needs a port"), "got: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original content");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_draft_opens_a_broken_config_so_settings_can_repair_it() {
+        let dir = std::env::temp_dir().join("bpic_mcu_cfg_test_draft");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcu_devices.toml");
+        // Semantically invalid (unknown transport) but syntactically fine:
+        // load() refuses it, load_draft() must open it so the F4 screen can
+        // fix the vocabulary instead of forcing a trip to a text editor.
+        fs::write(
+            &path,
+            "[[mcu]]\nlabel = \"X\"\ntransport = \"zeromq\"\nport = \"COM3\"\n",
+        )
+        .unwrap();
+        assert!(load(&path).is_err());
+        let draft = load_draft(&path).expect("draft parses");
+        assert_eq!(draft.mcu[0].transport, "zeromq");
+        // Syntactically broken TOML is still refused — there is no draft to
+        // show for a file the parser cannot read at all.
+        fs::write(&path, "this is not = = toml").unwrap();
+        assert!(load_draft(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
