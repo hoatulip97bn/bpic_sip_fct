@@ -84,6 +84,12 @@ pub fn tui_journal(dd: &Path, run_id: &str) -> PathBuf {
     logs_dir(dd).join(format!("bpic-tui-{run_id}.jsonl"))
 }
 
+/// Persisted console session state: `<data>/session.toml` (see
+/// [`crate::persist`] for what it holds — and what it deliberately does not).
+pub fn session_file(dd: &Path) -> PathBuf {
+    dd.join("session.toml")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

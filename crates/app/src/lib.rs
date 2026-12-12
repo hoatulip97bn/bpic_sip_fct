@@ -8,6 +8,7 @@ pub mod durable;
 pub mod mcu;
 pub mod mcp;
 pub mod paths;
+pub mod persist;
 pub mod result;
 pub mod session;
 /// The step executor: recipe → steps → events.

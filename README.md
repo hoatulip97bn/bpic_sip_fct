@@ -26,7 +26,7 @@ them). The console is the only front end: there is no separate GUI.
 | `plugin_host` | SDK↔engine version negotiation and envelope schema gating (G1): reject out-of-range workers before any production event | Process management (X2) |
 | `ui_profile` | Layout-safe profile resolution (G5): deterministic column layout — mandatory fields always visible, priority-desc then declaration-order tie-break; presentation-only | Rendering, widgets, Abort rebind |
 | `ui` | **X4:** Ratatui rendering of the resolver's output — read-only view model, snapshot-tested at fixed sizes, minimal safety screen, DUT-ID masking, every condition also carries text (colour is never the only signal) | Terminal I/O, event loop, keybindings, business rules |
-| `app` | `bpic` CLI: `doctor`, `lint`, `run --mode sim`, `replay`, `diff`, `ui-layout`, `ui-preview`, `handler-check`, `uart-log`, `result`, `mcp`, `uart-test` (Windows-only live probe: read-only allow-list + hard deny-list, reuses the `cyg` codec, no recipe/journal/verdict); and `durable` — the preflight → manifest → journaled-append path shared by the CLI, the tests and the MCP tools. Also owns `step` (the recipe step executor), `uart_log` (per-step human-readable log), `result` (what a run amounted to), the interactive station console (`tui`), and `mcu` — the MCU liveness probe and its `mcu_devices.toml` config (the former standalone `bpic-gui` window was removed; its probe and config live here) | Second sequence engine |
+| `app` | `bpic` CLI: `doctor`, `lint`, `run --mode sim`, `replay`, `diff`, `ui-layout`, `ui-preview`, `handler-check`, `uart-log`, `result`, `mcp`, `users` (station accounts for the console's engineer gate), `uart-test` (Windows-only live probe: read-only allow-list + hard deny-list, reuses the `cyg` codec, no recipe/journal/verdict); and `durable` — the preflight → manifest → journaled-append path shared by the CLI, the tests and the MCP tools. Also owns `step` (the recipe step executor), `uart_log` (per-step human-readable log), `result` (what a run amounted to), the interactive station console (`tui`), and `mcu` — the MCU liveness probe and its `mcu_devices.toml` config (the former standalone `bpic-gui` window was removed; its probe and config live here) | Second sequence engine |
 | `mcp` | **Model Context Protocol over stdio** (JSON-RPC 2.0 framing, the serve loop, the shape of a tool description): hands every call to the `ToolProvider` the application supplies | Station logic, journals, verdicts, any domain type |
 
 Also: `schemas/event.schema.json` (SDK contract: `sdk_version`, dual-clock fields,
@@ -61,14 +61,38 @@ records a half step — and its journal is still written) · `/` filter sites
 (Dashboard, Events, UART, Result, Recipe, **MCU Links**) · `m` MCU links ·
 `h`/`l` pane left/right · `j`/`k` down/up · `d`/`u` half-page · `gg`/`G`
 top/bottom · `f` follow · `Enter` site detail (when the detail pane is folded
-away on a narrow terminal, < 100 cols) · `F2` station health · `F3`
-engineering trace (the raw event journal — the audit view) · `v` visual mode
+away on a narrow terminal, < 100 cols) · `M` station-mode picker · `L`
+sign in/out · `F2` station health · `F3`
+engineering trace (the raw event journal — the audit view; needs an
+engineer sign-in, see below) · `v` visual mode
 (`j`/`k` extend the selection, `y` yanks the selected lines to the system
 clipboard) · `?`/`F1` help · `Esc` closes help / overlay / leaves visual mode
 — never quits; only `q` (or Ctrl+C) quits, and while a run is in flight the
 first press only arms the quit (the journal is written when the run finishes).
 Arrow keys work side by side with everything: `↑`/`↓` = `j`/`k`, `←`/`→` =
 `h`/`l`.
+
+**Sign-in and modes**: the header badge always shows the station mode
+(`SIM` in this build) and `M` opens the mode picker — every mode, with what
+it would need; modes this build cannot serve are refused with the reason,
+never silently switched to. `L` signs in against `<data-dir>/users.toml`.
+Accounts are made deliberately, from the CLI:
+
+```sh
+cargo run -p bpic -- users add --name eng1 --role engineer   # hidden prompt
+cargo run -p bpic -- users add --name eng2 --role operator --password-stdin
+cargo run -p bpic -- users list        # names + roles, never secrets
+cargo run -p bpic -- users remove --name eng1
+```
+
+The engineering trace (`F3`) needs a verified engineer; everything an
+operator needs day to day (run, reset, scenario, filter, panes, MCU monitor,
+health) stays open — the operator console is minimal by being sufficient, not
+by being locked. The signed-in identity shows in the header
+(`user:eng1(ENG)`, or `user:—` when nobody is). Passwords are stored only as
+salted SHA-256 hashes (file chmod 600 on unix), and a sign-in deliberately
+never survives a restart — a privileged session that outlived a reboot would
+be an unattended engineer seat.
 
 **MCU Links pane**: one row per WIB/TIB serial link — `ONLINE` / `OFFLINE` /
 `LINK ERROR`, last-online age, and the evidence line — probed with the same
@@ -90,7 +114,7 @@ Finished runs write `bpic-tui-<run_id>.jsonl`, which `replay`/`result`/
 `uart-log` read back unchanged.
 
 ```sh
-cargo test --workspace          # 199 tests, no network, no I/O outside tempdir
+cargo test --workspace          # 230 tests, no network, no I/O outside tempdir
 cargo run -p bpic -- doctor --profile cyg --read-only
 cargo run -p bpic -- lint examples/recipes/fixture_identity.yaml
 cargo run -p bpic -- lint examples/recipes/mcu_info_selftest.yaml
@@ -260,7 +284,18 @@ whatever folder the console happened to be launched from:
 <data-dir>/recipes/                         user test plans (searched by the
                                             console before the bundled ones)
 <data-dir>/mcu_devices.toml                 MCU link config (hot-reloaded)
+<data-dir>/users.toml                       station accounts (salted hashes,
+                                            chmod 600 on unix)
+<data-dir>/session.toml                     last console session: mode, pane,
+                                            last recipe
 ```
+
+The console comes back ready to test: `session.toml` restores the last mode,
+pane and recipe (an explicit `--recipe` always wins). A missing or broken
+session file is never fatal — the console starts on defaults and says so in
+the status line. Sign-in, the site filter and run history are deliberately
+not persisted: a stale filter silently hiding rows after a reboot is a trap,
+and the journals under `logs/` are the record of every run.
 
 Resolution order: `--data-dir DIR` (global flag — before or after the
 subcommand) > `$BPIC_DATA_DIR` > platform default (`%LOCALAPPDATA%\bpic` on

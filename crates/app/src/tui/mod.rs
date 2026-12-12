@@ -110,7 +110,23 @@ fn resolve_recipe(
 }
 
 pub fn run(args: TuiArgs) -> Result<()> {
-    let (src, recipe_desc) = resolve_recipe(args.recipe.as_deref(), &args.data_dir)?;
+    // The console comes back ready to test: the last session's mode, pane and
+    // recipe are restored from `session.toml` (see `crate::persist` for what
+    // is deliberately *not* persisted — sign-in, filter, run history). An
+    // explicit --recipe beats the persisted one, always. A broken state file
+    // never stops the console: it starts on defaults and says so.
+    let (state, state_error) = match crate::persist::ConsoleState::load(&args.data_dir) {
+        Ok(s) => (s, None),
+        Err(e) => (crate::persist::ConsoleState::default(), Some(e)),
+    };
+    let requested: Option<std::path::PathBuf> = args.recipe.clone().or_else(|| {
+        state
+            .last_recipe
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+    });
+    let (src, recipe_desc) = resolve_recipe(requested.as_deref(), &args.data_dir)?;
     let recipes = compile_yaml(&src)?;
     let recipe: IrRecipe = recipes
         .into_iter()
@@ -128,11 +144,25 @@ pub fn run(args: TuiArgs) -> Result<()> {
     // place to drop its test plans (a failure here is not a console failure).
     app.data_dir = args.data_dir.clone();
     let _ = std::fs::create_dir_all(crate::paths::recipes_dir(&args.data_dir));
+    // Restore the persisted session context (mode + pane). Mode restoration
+    // is safe today because R1 serves SIM only and a refused mode can never
+    // become current; when more modes are served, this restore must re-check
+    // availability — and gate a non-default mode behind an engineer session.
+    if let Some(m) = crate::StationMode::from_tag(&state.mode) {
+        app.mode = m;
+    }
+    if let Some(v) = View::ALL.get(state.pane as usize).copied() {
+        app.view = v;
+    }
     app.scenario = scenario;
     app.scenario_name = args.scenario.clone();
     app.recipe = Some(recipe.clone());
+    app.recipe_path = Some(recipe_desc.clone());
     app.lint_warnings = lint_warnings;
-    app.status = format!("recipe: {recipe_desc} — press r to run (sim)");
+    app.status = match state_error {
+        Some(e) => format!("session state unreadable ({e}) — defaults restored"),
+        None => format!("recipe: {recipe_desc} — press r to run (sim)"),
+    };
     start_mcu_monitor(&mut app);
 
     if let Some(journal) = &args.replay {
@@ -147,6 +177,10 @@ pub fn run(args: TuiArgs) -> Result<()> {
     // it can still be read.
     install_panic_hook();
     let outcome = event_loop(&mut terminal, &mut app, &recipe);
+    // Persist the session on the way out: mode, pane and recipe come back on
+    // the next start. Best-effort — a session file that will not write is a
+    // lost convenience, never a failed console.
+    save_session(&app);
     teardown_terminal(&mut terminal)?;
     outcome
 }
@@ -989,6 +1023,7 @@ fn event_loop(
                             app.view = *v;
                             app.scroll = 0;
                             app.detail_open = false;
+                            save_session(app);
                         }
                     }
                     KeyCode::Char('h')
@@ -1009,6 +1044,7 @@ fn event_loop(
                             View::ALL[(i + delta) % View::ALL.len()]
                         };
                         app.scroll = 0;
+                        save_session(app);
                     }
                     KeyCode::Char('v') => match draw::pane_lines(app) {
                         Some(lines) if !lines.is_empty() => {
@@ -1105,6 +1141,21 @@ fn event_loop(
 }
 
 /// The quit keys: `q`, and Ctrl+C (raw mode delivers it as a key event).
+/// Write the persisted session state (mode, pane, last recipe) atomically.
+/// Best-effort by contract: the console never fails because a convenience
+/// file would not write.
+fn save_session(app: &App) {
+    let state = crate::persist::ConsoleState {
+        mode: app.mode.tag().to_string(),
+        pane: View::ALL
+            .iter()
+            .position(|v| *v == app.view)
+            .unwrap_or(0) as u8,
+        last_recipe: app.recipe_path.clone(),
+    };
+    let _ = state.save(&app.data_dir);
+}
+
 /// Verify the typed credentials against `<data-dir>/users.toml` (re-read on
 /// every attempt, so an account added while the console runs works without a
 /// restart). The password is consumed either way: it lives in memory for the
@@ -1149,6 +1200,9 @@ fn select_mode(app: &mut App) {
             } else {
                 app.mode = target;
                 app.status = format!("mode → {}", target.badge());
+                // A mode change is worth surviving a crash, not just a clean
+                // exit: save now, and again on the way out.
+                save_session(app);
             }
         }
         ModeAvailability::Refused(reason) => {
@@ -1399,6 +1453,24 @@ mod tests {
         app.login_pw = "op-pass".into();
         try_sign_in(&mut app);
         assert_eq!(app.session.map(|s| s.role), Some(Role::Operator));
+        std::fs::remove_dir_all(&dd).ok();
+    }
+
+    #[test]
+    fn the_session_state_round_trips_mode_pane_and_recipe() {
+        let dd = temp_data_dir("session");
+        let mut app = App::new("cyg", 1, "R-T");
+        app.data_dir = dd.clone();
+        app.view = View::Mcu;
+        app.recipe_path = Some(String::from("/plans/lot42.yaml"));
+        save_session(&app);
+        let s = crate::persist::ConsoleState::load(&dd).unwrap();
+        assert_eq!(s.mode, "sim");
+        assert_eq!(
+            s.pane,
+            View::ALL.iter().position(|v| *v == View::Mcu).unwrap() as u8
+        );
+        assert_eq!(s.last_recipe.as_deref(), Some("/plans/lot42.yaml"));
         std::fs::remove_dir_all(&dd).ok();
     }
 

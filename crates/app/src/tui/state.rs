@@ -507,6 +507,10 @@ pub struct App {
     /// What the last frame drew where — mouse hit-testing.
     pub hit: HitRegions,
     pub recipe: Option<IrRecipe>,
+    /// How `resolve_recipe` described the loaded recipe (a path, or the
+    /// embedded marker). Persisted as `last_recipe` in `session.toml` so the
+    /// console comes back with the operator's plan, not the bundled default.
+    pub recipe_path: Option<String>,
     pub lint_warnings: Vec<String>,
     /// The worker channel kept alive for the console's whole life: dropping
     /// every sender would make the receiver report disconnect, which the loop
@@ -580,6 +584,7 @@ impl App {
             mcu_shared: None,
             hit: HitRegions::default(),
             recipe: None,
+            recipe_path: None,
             lint_warnings: Vec::new(),
             tx,
             abort_token: crate::step::AbortToken::default(),
