@@ -33,6 +33,8 @@ Also: `schemas/event.schema.json` (SDK contract: `sdk_version`, dual-clock field
 `trace_evicted`, `storage_refused`, and the step-identity kinds `step_begin` /
 `step_end` / `step_skipped`), `examples/recipes/fixture_identity.yaml`,
 `examples/recipes/fixture_with_calibration.yaml`,
+`examples/recipes/mcu_info_selftest.yaml` (MCU info + SELF_TEST — the CYG
+`measure` item family, mirroring the vendor's `Fixture_info` plan rows),
 `examples/ui.toml`, `examples/handler.toml` (`contract_status = "illustrative"` —
 X3 sign-off required before live encode), and `crates/app/tests/golden_replay.rs`
 (offline goldens, including the durable run path).
@@ -88,9 +90,12 @@ Finished runs write `bpic-tui-<run_id>.jsonl`, which `replay`/`result`/
 `uart-log` read back unchanged.
 
 ```sh
-cargo test --workspace          # 175 tests, no network, no I/O outside tempdir
+cargo test --workspace          # 199 tests, no network, no I/O outside tempdir
 cargo run -p bpic -- doctor --profile cyg --read-only
 cargo run -p bpic -- lint examples/recipes/fixture_identity.yaml
+cargo run -p bpic -- lint examples/recipes/mcu_info_selftest.yaml
+cargo run -p bpic -- run --mode sim --scenario ok \
+    --recipe examples/recipes/mcu_info_selftest.yaml --journal /tmp/mcu.jsonl
 BPIC_EXPECTED_FIXTURE_SN=SIM-FIX-0001 \
   cargo run -p bpic -- run --mode sim --scenario ok \
     --recipe examples/recipes/fixture_identity.yaml --journal /tmp/j.jsonl
