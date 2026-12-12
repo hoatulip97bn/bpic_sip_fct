@@ -29,6 +29,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 
 use bpic_domain::Result;
 use bpic_flow::{compile_yaml, lint, IrRecipe};
+use crate::{ModeAvailability, StationMode};
 
 use state::{App, McuRow, Msg, Phase, View};
 
@@ -751,6 +752,28 @@ fn event_loop(
                     continue;
                 }
 
+                // The mode picker traps focus: j/k move the candidate, Enter
+                // applies it (an unservable mode is refused with its reason),
+                // M/Esc close it. Navigation must not run behind an open modal.
+                if app.mode_open {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('M') => app.mode_open = false,
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            app.mode_selected = (app.mode_selected + 1) % StationMode::ALL.len()
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            app.mode_selected = if app.mode_selected == 0 {
+                                StationMode::ALL.len() - 1
+                            } else {
+                                app.mode_selected - 1
+                            }
+                        }
+                        KeyCode::Enter => select_mode(app),
+                        _ => {}
+                    }
+                    continue;
+                }
+
                 // Health/trace overlays trap focus: scroll keys navigate the
                 // overlay, Esc/F2/F3 close it, everything else is swallowed so
                 // navigation cannot run behind it.
@@ -871,6 +894,20 @@ fn event_loop(
                         app.detail_open = false;
                         app.health_open = false;
                         app.status = String::from("engineering trace — F3/Esc close, j/k scroll");
+                    }
+                    // The station mode picker (M): the discoverable answer to
+                    // "how do I switch modes?" — it opens with the current
+                    // mode's position preselected, so Enter is always safe.
+                    KeyCode::Char('M') => {
+                        app.mode_open = true;
+                        app.help = false;
+                        app.detail_open = false;
+                        app.health_open = false;
+                        app.trace_open = false;
+                        app.mode_selected = StationMode::ALL
+                            .iter()
+                            .position(|m| *m == app.mode)
+                            .unwrap_or(0);
                     }
                     // Digits jump straight to a pane — the keyboard form of
                     // the clickable tab strip.
@@ -995,6 +1032,30 @@ fn event_loop(
 }
 
 /// The quit keys: `q`, and Ctrl+C (raw mode delivers it as a key event).
+/// Apply the highlighted mode. R1 serves SIM only: every other mode is
+/// refused with its reason — a refusal is a message, never a state change —
+/// and a switch is never silent: the status line says what happened.
+fn select_mode(app: &mut App) {
+    let target = StationMode::ALL
+        .get(app.mode_selected)
+        .copied()
+        .unwrap_or(StationMode::Sim);
+    app.mode_open = false;
+    match target.availability() {
+        ModeAvailability::Served => {
+            if target == app.mode {
+                app.status = format!("already in {} mode", target.badge());
+            } else {
+                app.mode = target;
+                app.status = format!("mode → {}", target.badge());
+            }
+        }
+        ModeAvailability::Refused(reason) => {
+            app.status = format!("{} mode refused: {reason}", target.badge());
+        }
+    }
+}
+
 fn is_quit_key(key: &crossterm::event::KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('q'))
         || (key.code == KeyCode::Char('c')
@@ -1154,4 +1215,36 @@ fn copy_to_clipboard(text: &str) -> std::result::Result<String, String> {
 /// streams go nowhere: log file + message box. A no-op elsewhere.
 pub fn report_fatal(msg: &str) {
     win_console::fatal(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusing_a_mode_never_changes_the_active_mode() {
+        let mut app = App::new("cyg", 1, "R-T");
+        app.mode_selected = StationMode::ALL
+            .iter()
+            .position(|m| *m == StationMode::Online)
+            .unwrap();
+        select_mode(&mut app);
+        assert_eq!(app.mode, StationMode::Sim);
+        assert!(app.status.contains("refused"), "{}", app.status);
+        assert!(
+            app.status.contains("hardware backend"),
+            "the refusal must carry its reason: {}",
+            app.status
+        );
+        assert!(!app.mode_open, "the picker closes after applying");
+    }
+
+    #[test]
+    fn selecting_the_current_mode_says_so_instead_of_moving() {
+        let mut app = App::new("cyg", 1, "R-T");
+        app.mode_selected = 0;
+        select_mode(&mut app);
+        assert_eq!(app.mode, StationMode::Sim);
+        assert!(app.status.contains("already in SIM"), "{}", app.status);
+    }
 }

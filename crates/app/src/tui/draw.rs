@@ -17,6 +17,7 @@ use ratatui::{
 };
 
 use super::state::{self, App, Phase, View};
+use crate::{ModeAvailability, StationMode};
 
 pub fn frame(app: &mut App, f: &mut Frame) {
     // Hit regions belong to this frame only: clear first, so a click can never
@@ -52,6 +53,8 @@ pub fn frame(app: &mut App, f: &mut Frame) {
 
     if app.help {
         draw_help(f);
+    } else if app.mode_open {
+        draw_mode_picker(app, f, size);
     } else if app.health_open {
         draw_health_overlay(app, f, size);
     } else if app.trace_open {
@@ -152,8 +155,11 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
             " BPIC ",
             Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
         ),
+        // The mode badge is the station's active mode — always visible, so
+        // "what mode am I in?" never needs a manual (and `M` answers "how do
+        // I change it?"). Text first: colour is never the only signal.
         Span::styled(
-            " SIM ",
+            format!(" {} ", app.mode.badge()),
             Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
         ),
         Span::raw("  safety:"),
@@ -553,6 +559,64 @@ fn draw_trace_overlay(app: &App, f: &mut Frame, area: Rect) {
     f.render_widget(
         Paragraph::new(window)
             .block(Block::default().title(title).borders(Borders::ALL)),
+        rect,
+    );
+}
+
+/// The mode picker (`M`): every station mode with what it would need. The
+/// highlighted entry is the candidate, the current mode is labelled, and an
+/// unservable mode shows its refusal reason right beside it — this overlay is
+/// the whole answer to "how do I switch modes, and why can't I?".
+fn draw_mode_picker(app: &App, f: &mut Frame, area: Rect) {
+    let mut body = vec![
+        Line::from(Span::styled(
+            format!("station mode — current: {}", app.mode.badge()),
+            Style::default().bold(),
+        )),
+        Line::from(""),
+    ];
+    for (i, m) in StationMode::ALL.iter().enumerate() {
+        let selected = i == app.mode_selected;
+        let marker = if selected { ">" } else { " " };
+        let name_style = if selected {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let (avail, avail_style, reason) = match m.availability() {
+            ModeAvailability::Served => (
+                "served",
+                Style::default().fg(Color::Green),
+                String::new(),
+            ),
+            ModeAvailability::Refused(r) => (
+                "refused",
+                Style::default().fg(Color::Yellow),
+                format!(" — {r}"),
+            ),
+        };
+        let current = if *m == app.mode { "  (current)" } else { "" };
+        body.push(Line::from(vec![
+            Span::styled(format!(" {marker} "), Style::default().fg(Color::Cyan)),
+            Span::styled(format!("{:<12}", m.badge()), name_style),
+            Span::styled(format!("{avail}{current}"), avail_style),
+            Span::styled(reason, Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+    body.push(Line::from(""));
+    body.push(Line::from(Span::styled(
+        " j/k select · Enter apply · M/Esc close",
+        Style::default().fg(Color::DarkGray),
+    )));
+    let rect = centered(78, body.len() as u16 + 2, area);
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(body).block(
+            Block::default()
+                .title(" mode ")
+                .borders(Borders::ALL)
+                .style(Style::default().bg(Color::Black)),
+        ),
         rect,
     );
 }
@@ -971,6 +1035,7 @@ fn hint_strings(app: &App) -> Vec<String> {
         String::from("x:reset"),
         String::from("/:filter"),
         String::from("1-6:pane"),
+        String::from("M:mode"),
         String::from("h/l:pane"),
         String::from("j/k:move"),
         String::from("d/u:page"),
@@ -996,7 +1061,7 @@ fn draw_help(f: &mut Frame) {
         Line::from(" s        cycle scenario        x   reset the board"),
         Line::from(" A        abort in-flight run (its journal is still written)"),
         Line::from(" /        filter sites (display only)     Esc  clear filter"),
-        Line::from(" 1-6      jump to pane          m   MCU links"),
+        Line::from(" 1-6      jump to pane   M mode picker · m MCU links"),
         Line::from(" h / l    pane left/right       j/k down / select site"),
         Line::from(" d / u    half-page             gg/G top/bottom · f follow"),
         Line::from(" Enter    site detail (when the pane is folded, < 100 cols)"),
@@ -1010,11 +1075,11 @@ fn draw_help(f: &mut Frame) {
         Line::from(" written when the run finishes)"),
         Line::from(""),
         Line::from(Span::styled(
-            " Runs are SIM-only by design: production modes are unwired",
+            " Only SIM is served by this build — M lists what ONLINE/OFFLINE/",
             Style::default(),
         )),
         Line::from(Span::styled(
-            " until preflight lands (plan §4); events shown == journal.",
+            " CALIBRATION would need; events shown == journal.",
             Style::default(),
         )),
     ];
@@ -1239,5 +1304,38 @@ mod tests {
         assert_eq!(ellipsize("abcdef", 4), "abc…");
         assert_eq!(ellipsize("", 3), "");
         assert_eq!(ellipsize("abc", 0), "…");
+    }
+
+    /// The header always shows the active mode — "what mode am I in?" never
+    /// needs a manual, and the badge follows the mode rather than lying.
+    #[test]
+    fn the_header_shows_the_station_mode() {
+        let mut app = App::new("R1", 4, "run-mode");
+        let text = render(&mut app, 100, 30).join("\n");
+        assert!(text.contains(" SIM "), "the default mode must be visible");
+        app.mode = StationMode::Online;
+        let text = render(&mut app, 100, 30).join("\n");
+        assert!(text.contains(" ONLINE "));
+        assert!(
+            !text.contains(" SIM "),
+            "the badge must not keep showing a stale mode"
+        );
+    }
+
+    /// The picker lists every mode with its availability: served or refused
+    /// with a reason — a refusal is a message, never a dead end.
+    #[test]
+    fn the_mode_picker_lists_every_mode_with_availability() {
+        let mut app = App::new("R1", 4, "run-picker");
+        app.mode_open = true;
+        app.mode_selected = 2;
+        let text = render(&mut app, 100, 30).join("\n");
+        for badge in ["SIM", "ONLINE", "OFFLINE", "CALIBRATION"] {
+            assert!(text.contains(badge), "picker missing {badge}");
+        }
+        assert!(text.contains("served"), "SIM must show as served");
+        assert!(text.contains("refused"), "the others must show as refused");
+        assert!(text.contains("(current)"), "the active mode must be labelled");
+        assert!(text.contains('>'), "the highlighted candidate must be marked");
     }
 }

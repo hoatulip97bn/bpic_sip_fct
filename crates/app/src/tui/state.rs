@@ -11,7 +11,7 @@ use bpic_domain::event::{EventKind, RunEvent};
 use bpic_flow::IrRecipe;
 use bpic_sim::Scenario;
 
-use crate::{result, uart_log};
+use crate::{result, uart_log, StationMode};
 
 /// The panes the console can show. `1`..=`6` select them directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -407,6 +407,12 @@ pub struct App {
     pub sites: Vec<SiteState>,
     pub scenario: Scenario,
     pub scenario_name: String,
+    /// The station mode in force. R1 serves SIM only; the `M` picker shows
+    /// the rest with an honest refusal reason (see [`crate::StationMode`]).
+    pub mode: StationMode,
+    /// The mode picker overlay (`M`) and the highlighted mode.
+    pub mode_open: bool,
+    pub mode_selected: usize,
     pub profile: String,
     pub run_id: String,
     /// Lot / route / operator identity for the header. SIM records none of
@@ -510,6 +516,9 @@ impl App {
             sites: (1..=sites).map(SiteState::new).collect(),
             scenario: Scenario::Ok,
             scenario_name: "ok".into(),
+            mode: StationMode::default(),
+            mode_open: false,
+            mode_selected: 0,
             profile: profile.to_string(),
             run_id: run_id.to_string(),
             lot: None,
