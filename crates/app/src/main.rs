@@ -30,6 +30,13 @@ use bpic::uart_log;
     long_about = "Running `bpic` with no subcommand opens the interactive station console. The subcommands are the backend surface: the same session, executor and event rules the console drives, usable headless, scripted, or over MCP."
 )]
 struct Cli {
+    /// Station data directory: run journals, UART logs, manifests, console
+    /// run journals, user recipes and the MCU config live under it. Default:
+    /// $BPIC_DATA_DIR, else the platform app-data directory (%LOCALAPPDATA%\bpic
+    /// on Windows, ~/.local/share/bpic elsewhere).
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
     /// Omit to open the interactive console (`bpic tui`).
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -63,9 +70,12 @@ enum Cmd {
         /// Recipe file (identity flow family)
         #[arg(long)]
         recipe: PathBuf,
-        /// Journal output path
-        #[arg(long, default_value = "bpic-journal.jsonl")]
-        journal: PathBuf,
+        /// Journal output path. Default: <data-dir>/logs/bpic-journal.jsonl.
+        /// An explicit path is never rerouted through the data directory and
+        /// its parent is never created (S1: the operator mounts the journal
+        /// volume; a run on an unmounted volume fails loudly).
+        #[arg(long)]
+        journal: Option<PathBuf>,
         #[arg(long, default_value = "R-LOCAL")]
         run_id: String,
         /// Handler bundle to pin in the run manifest (G4 profile)
@@ -134,9 +144,9 @@ enum Cmd {
         #[arg(long, default_value = "cyg")]
         profile: String,
         /// Recipe file (identity flow family). Omit to use the bundled
-        /// fixture_identity.yaml (searched in the working directory, next to
-        /// the executable, and in examples/recipes; the embedded default is
-        /// the last resort).
+        /// fixture_identity.yaml (searched in the working directory, in
+        /// <data-dir>/recipes, next to the executable, and in
+        /// examples/recipes; the embedded default is the last resort).
         #[arg(long)]
         recipe: Option<PathBuf>,
         /// Initial sim scenario: ok | missing-suffix | wrong-fixture |
@@ -223,10 +233,13 @@ fn win_console_available() -> bool {
 
 fn real_main() -> bpic_domain::Result<()> {
     let cli = Cli::parse();
+    // One data directory for the whole install: logs, recipes, MCU config.
+    // Resolved once here so every subcommand and the console agree.
+    let dd = bpic::paths::data_dir(cli.data_dir.as_deref());
     // No subcommand: the console is the front door. The CLI subcommands are
     // the backend surface — same session, same events, headless.
     if cli.cmd.is_none() {
-        return tui_cmd(None);
+        return tui_cmd(None, dd);
     }
     match cli.cmd.unwrap() {
         Cmd::Mcp => {
@@ -252,9 +265,12 @@ fn real_main() -> bpic_domain::Result<()> {
             sites,
             run_id,
             replay,
-        } => tui_cmd(Some(tui_args(
-            profile, recipe, scenario, sites, run_id, replay,
-        ))),
+        } => tui_cmd(
+            Some(tui_args(
+                profile, recipe, scenario, sites, run_id, replay, dd.clone(),
+            )),
+            dd,
+        ),
         Cmd::Run {
             mode,
             profile,
@@ -270,6 +286,15 @@ fn real_main() -> bpic_domain::Result<()> {
         } => {
             let scenario = bpic::scenario_from(&scenario)?;
             let expected = std::env::var("BPIC_EXPECTED_FIXTURE_SN").ok();
+            // The default journal lives under the data directory; an explicit
+            // one is taken as given (S1 — see the flag's help).
+            let journal = match journal {
+                Some(j) => j,
+                None => {
+                    bpic::paths::ensure_logs_dir(&dd)?;
+                    bpic::paths::default_journal(&dd)
+                }
+            };
             // One durable path shared with the integration tests and the MCP
             // server: preflight (G2/X1), pinned manifest (G1/G7), journaled
             // events under bounded trace accounting (G9).
@@ -352,6 +377,7 @@ fn tui_args(
     sites: u16,
     run_id: Option<String>,
     replay: Option<PathBuf>,
+    data_dir: PathBuf,
 ) -> bpic::tui::TuiArgs {
     bpic::tui::TuiArgs {
         profile,
@@ -366,13 +392,14 @@ fn tui_args(
             format!("R-TUI-{secs}")
         }),
         replay,
+        data_dir,
     }
 }
 
-fn tui_cmd(args: Option<bpic::tui::TuiArgs>) -> bpic_domain::Result<()> {
+fn tui_cmd(args: Option<bpic::tui::TuiArgs>, dd: PathBuf) -> bpic_domain::Result<()> {
     match args {
         Some(a) => bpic::tui::run(a),
-        None => bpic::tui::run(bpic::tui::TuiArgs::default_console()),
+        None => bpic::tui::run(bpic::tui::TuiArgs::default_console(dd)),
     }
 }
 

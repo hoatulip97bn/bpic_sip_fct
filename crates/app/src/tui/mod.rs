@@ -43,12 +43,15 @@ pub struct TuiArgs {
     pub run_id: String,
     /// Load a finished journal into the console instead of running (read-only).
     pub replay: Option<std::path::PathBuf>,
+    /// Where this install keeps its files: run journals under `logs/`, user
+    /// recipes under `recipes/`, the MCU config at the top (see [`crate::paths`]).
+    pub data_dir: std::path::PathBuf,
 }
 
 impl TuiArgs {
     /// The arguments a bare `bpic` gets: the bundled recipe, eight sites,
-    /// the happy-path scenario, a fresh run id.
-    pub fn default_console() -> Self {
+    /// the happy-path scenario, a fresh run id, the resolved data directory.
+    pub fn default_console(data_dir: std::path::PathBuf) -> Self {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -60,6 +63,7 @@ impl TuiArgs {
             sites: 8,
             run_id: format!("R-TUI-{secs}"),
             replay: None,
+            data_dir,
         }
     }
 }
@@ -70,15 +74,20 @@ const EMBEDDED_RECIPE: &str = include_str!("../../../../examples/recipes/fixture
 
 /// Where the recipe comes from: the explicit path if given (missing is an
 /// error — a typo must not silently fall back), otherwise the first hit of
-/// cwd, examples/recipes next to cwd and next to the executable, and finally
-/// the embedded copy.
-fn resolve_recipe(requested: Option<&std::path::Path>) -> Result<(String, String)> {
+/// cwd, the data directory's `recipes/` (where a station keeps its test
+/// plans), examples/recipes next to cwd and next to the executable, and
+/// finally the embedded copy.
+fn resolve_recipe(
+    requested: Option<&std::path::Path>,
+    data_dir: &std::path::Path,
+) -> Result<(String, String)> {
     if let Some(p) = requested {
         let src = std::fs::read_to_string(p)?;
         return Ok((src, p.display().to_string()));
     }
     let mut candidates: Vec<std::path::PathBuf> =
         vec!["examples/recipes/fixture_identity.yaml".into()];
+    candidates.push(crate::paths::recipes_dir(data_dir).join("fixture_identity.yaml"));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("examples/recipes/fixture_identity.yaml"));
@@ -99,7 +108,7 @@ fn resolve_recipe(requested: Option<&std::path::Path>) -> Result<(String, String
 }
 
 pub fn run(args: TuiArgs) -> Result<()> {
-    let (src, recipe_desc) = resolve_recipe(args.recipe.as_deref())?;
+    let (src, recipe_desc) = resolve_recipe(args.recipe.as_deref(), &args.data_dir)?;
     let recipes = compile_yaml(&src)?;
     let recipe: IrRecipe = recipes
         .into_iter()
@@ -112,6 +121,11 @@ pub fn run(args: TuiArgs) -> Result<()> {
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
 
     let mut app = App::new(&args.profile, args.sites, &args.run_id);
+    // The console's run journals and MCU config resolve under the data dir;
+    // the recipes folder is created best-effort so a station has an obvious
+    // place to drop its test plans (a failure here is not a console failure).
+    app.data_dir = args.data_dir.clone();
+    let _ = std::fs::create_dir_all(crate::paths::recipes_dir(&args.data_dir));
     app.scenario = scenario;
     app.scenario_name = args.scenario.clone();
     app.recipe = Some(recipe.clone());
@@ -295,10 +309,17 @@ fn drain(app: &mut App) -> bool {
 
 // ------------------------------------------------------------------ MCU links
 
-/// Where the MCU device config lives: next to the exe first (the deployed
-/// station PC), then the working directory. If neither exists the console
-/// writes the sample into the exe directory so there is something to edit.
-fn locate_mcu_config() -> std::path::PathBuf {
+/// Where the MCU device config lives: the data directory first (the
+/// canonical home of an install — one folder, and not a program directory
+/// that may be read-only), then next to the exe (a deployed station PC that
+/// already has one there), then the working directory. If none exists the
+/// console writes the sample into the data directory so there is something
+/// to edit.
+fn locate_mcu_config(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let dd_path = data_dir.join("mcu_devices.toml");
+    if dd_path.exists() {
+        return dd_path;
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("mcu_devices.toml")));
@@ -311,7 +332,7 @@ fn locate_mcu_config() -> std::path::PathBuf {
     if cwd.exists() {
         return cwd;
     }
-    exe_dir.unwrap_or(cwd)
+    dd_path
 }
 
 /// Start the MCU liveness monitor: the console's own `mcu` module is the one
@@ -321,7 +342,7 @@ fn locate_mcu_config() -> std::path::PathBuf {
 /// elsewhere the pane still lists the configured MCUs, honestly labelled
 /// NOT PROBED (this OS has no serial stack for them).
 fn start_mcu_monitor(app: &mut App) {
-    let path = locate_mcu_config();
+    let path = locate_mcu_config(&app.data_dir);
     app.mcu_cfg_path = path.clone();
     let (cfg, notice) = crate::mcu::config::load_or_create_sample(&path);
     app.mcu_cfg_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -424,7 +445,10 @@ fn check_mcu_reload(app: &mut App) -> bool {
 
 fn write_journal(app: &mut App) -> Result<()> {
     use bpic_station_io::Journal;
-    let path = std::env::current_dir()?.join(format!("bpic-tui-{}.jsonl", app.run_id));
+    // Run journals land in the install's logs directory, not in whatever
+    // working directory the console happened to be launched from.
+    crate::paths::ensure_logs_dir(&app.data_dir)?;
+    let path = crate::paths::tui_journal(&app.data_dir, &app.run_id);
     let journal = Journal::open_buffered(&path)?;
     for e in app.all_events() {
         journal.append(e)?;

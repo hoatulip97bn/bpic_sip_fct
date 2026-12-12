@@ -7,6 +7,7 @@ pub mod durable;
 /// definition of ONLINE for a WIB/TIB link).
 pub mod mcu;
 pub mod mcp;
+pub mod paths;
 pub mod result;
 pub mod session;
 /// The step executor: recipe → steps → events.

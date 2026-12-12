@@ -247,6 +247,31 @@ client config. `crates/app/tests/mcp_stdio.rs` drives the real binary over a pip
 preflight refusal delivered as a tool error, and stdout purity while a tool
 renders a framed screen).
 
+## Where things live
+
+One data directory holds an install's files, so logs never scatter over
+whatever folder the console happened to be launched from:
+
+```
+<data-dir>/logs/bpic-journal.jsonl          run journals (bpic run)
+<data-dir>/logs/bpic-journal.jsonl.uart.log   UART evidence for the run
+<data-dir>/logs/bpic-journal.jsonl.manifest.json  pinned runtime manifest
+<data-dir>/logs/bpic-tui-<run_id>.jsonl     console run journals
+<data-dir>/recipes/                         user test plans (searched by the
+                                            console before the bundled ones)
+<data-dir>/mcu_devices.toml                 MCU link config (hot-reloaded)
+```
+
+Resolution order: `--data-dir DIR` (global flag — before or after the
+subcommand) > `$BPIC_DATA_DIR` > platform default (`%LOCALAPPDATA%\bpic` on
+Windows, `$XDG_DATA_HOME/bpic` or `~/.local/share/bpic` elsewhere).
+
+An existing `mcu_devices.toml` next to the exe or in the working directory is
+still honoured until it is moved into the data directory. An explicit
+`--journal PATH` is never rerouted and its parent directory is never created
+(S1: the operator, not the engine, mounts the journal volume — a run on an
+unmounted volume fails loudly instead of writing to the root filesystem).
+
 ## Rev 5 gap → code mapping
 
 | Gap | Resolution in code |

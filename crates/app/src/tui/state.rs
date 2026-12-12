@@ -427,6 +427,10 @@ pub struct App {
     pub follow: bool,
     pub status: String,
     pub journal_path: Option<std::path::PathBuf>,
+    /// Where this install keeps its files (run journals under `logs/`, user
+    /// recipes under `recipes/`, the MCU config at the top). Resolved once at
+    /// startup by `crate::paths::data_dir`; the console never re-derives it.
+    pub data_dir: std::path::PathBuf,
     /// True once the finished run's journal has been persisted — writing it
     /// twice would duplicate every line.
     pub journal_written: bool,
@@ -519,6 +523,9 @@ impl App {
             follow: true,
             status: String::from("press r to run the recipe on all sites (sim)"),
             journal_path: None,
+            // A sensible default so a hand-built App (tests, embedders) still
+            // has a valid data dir; the console overwrites it from the CLI.
+            data_dir: crate::paths::data_dir(None),
             journal_written: false,
             pending_g: false,
             dirty: true,

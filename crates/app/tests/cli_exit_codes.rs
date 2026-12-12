@@ -81,16 +81,28 @@ fn non_storage_failure_still_exits_1() {
     );
 }
 
-/// The CLI's *default* journal path is relative (`bpic-journal.jsonl`). A bare
-/// relative path lives in the current directory, so preflight must accept it.
+/// The CLI's *default* journal lives under the data directory
+/// (`<data-dir>/logs/bpic-journal.jsonl`), so a run from any working
+/// directory lands in the install's logs folder — and the logs folder is
+/// created when missing (the data dir is the app's own territory; an
+/// explicit `--journal` is still never rerouted and its directory still
+/// never created, S1).
 #[test]
-fn default_relative_journal_path_is_accepted() {
+fn default_journal_lives_under_the_data_dir() {
     let dir = scratch("relative");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let out = bpic()
         .current_dir(&dir)
-        .args(["run", "--recipe", RECIPE, "--run-id", "R-RELATIVE"])
+        .args([
+            "run",
+            "--data-dir",
+            dir.join("data").to_str().unwrap(),
+            "--recipe",
+            RECIPE,
+            "--run-id",
+            "R-RELATIVE",
+        ])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -101,8 +113,8 @@ fn default_relative_journal_path_is_accepted() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        dir.join("bpic-journal.jsonl").is_file(),
-        "journal not written"
+        dir.join("data/logs/bpic-journal.jsonl").is_file(),
+        "journal not written under the data dir"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
