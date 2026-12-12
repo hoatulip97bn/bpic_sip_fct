@@ -19,6 +19,9 @@ pub mod uart_log;
 /// Live UART probe for the WIB fixture port (`uart-test` subcommand).
 /// Engineering evidence gathering only — see the module docs for the gate.
 pub mod uart_test;
+/// Station user accounts (`<data-dir>/users.toml`) for the console's
+/// engineer gate — see the module docs for the credential model.
+pub mod users;
 
 /// Capability keys the R1 engine recognizes (flow lint allow-list).
 ///

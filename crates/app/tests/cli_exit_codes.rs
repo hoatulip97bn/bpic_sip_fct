@@ -149,3 +149,88 @@ fn successful_run_exits_0() {
     assert!(stdout.contains("journal durable: true"), "{stdout}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `bpic users add --password-stdin` creates `<data-dir>/users.toml` with no
+/// plaintext password in it; `users list` reads the account back; a duplicate
+/// add is refused; `users remove` clears it. The console only ever reads this
+/// file — accounts are made deliberately, from the CLI.
+#[test]
+fn users_cli_round_trips_through_the_data_dir() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = scratch("users");
+    let _ = std::fs::remove_dir_all(&dir);
+    let dd = dir.join("data");
+
+    let add = |name: &str, role: &str| {
+        let mut child = bpic()
+            .args([
+                "--data-dir",
+                dd.to_str().unwrap(),
+                "users",
+                "add",
+                "--name",
+                name,
+                "--role",
+                role,
+                "--password-stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"s3cret-pw\n").unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let out = add("eng1", "engineer");
+    assert!(
+        out.status.success(),
+        "add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // the account file exists and holds no plaintext password
+    let text = std::fs::read_to_string(dd.join("users.toml")).unwrap();
+    assert!(text.contains("eng1"));
+    assert!(!text.contains("s3cret"), "plaintext password reached disk");
+
+    // list shows the name and role tag, never the secret
+    let out = bpic()
+        .args(["--data-dir", dd.to_str().unwrap(), "users", "list"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success());
+    assert!(stdout.contains("eng1") && stdout.contains("ENG"), "{stdout}");
+    assert!(!stdout.contains("s3cret"));
+
+    // a duplicate name is refused and does not replace the account
+    let out = add("eng1", "operator");
+    assert!(!out.status.success(), "duplicate add must be refused");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
+
+    // remove clears the account
+    let out = bpic()
+        .args([
+            "--data-dir",
+            dd.to_str().unwrap(),
+            "users",
+            "remove",
+            "--name",
+            "eng1",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let out = bpic()
+        .args(["--data-dir", dd.to_str().unwrap(), "users", "list"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("no users"), "{stdout}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

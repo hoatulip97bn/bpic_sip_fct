@@ -24,6 +24,9 @@ bpic-ui-profile = { workspace = true }
 bpic-mcp = { workspace = true }
 bpic-ui = { workspace = true }
 toml = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 

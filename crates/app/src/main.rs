@@ -15,7 +15,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 
@@ -194,6 +194,36 @@ enum Cmd {
         #[arg(long)]
         allow_write: bool,
     },
+    /// Station user accounts for the console's engineer gate
+    /// (`<data-dir>/users.toml`). The console itself never creates accounts:
+    /// an account is made here, deliberately, by whoever administers the PC.
+    Users {
+        #[command(subcommand)]
+        command: UsersCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum UsersCmd {
+    /// Add a station user. The password is read from a hidden tty prompt,
+    /// or from stdin with --password-stdin (for provisioning scripts).
+    Add {
+        #[arg(long)]
+        name: String,
+        /// operator | engineer
+        #[arg(long)]
+        role: String,
+        /// Read the password from stdin (first line) instead of prompting
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Remove a station user
+    Remove {
+        #[arg(long)]
+        name: String,
+    },
+    /// List users (names + roles — never secrets)
+    List,
 }
 
 fn main() {
@@ -242,6 +272,7 @@ fn real_main() -> bpic_domain::Result<()> {
         return tui_cmd(None, dd);
     }
     match cli.cmd.unwrap() {
+        Cmd::Users { command } => users_cmd(command, &dd),
         Cmd::Mcp => {
             // stdin/stdout are the protocol. Anything printed here would
             // corrupt the stream for the client, so diagnostics go to stderr
@@ -401,6 +432,60 @@ fn tui_cmd(args: Option<bpic::tui::TuiArgs>, dd: PathBuf) -> bpic_domain::Result
         Some(a) => bpic::tui::run(a),
         None => bpic::tui::run(bpic::tui::TuiArgs::default_console(dd)),
     }
+}
+
+/// `bpic users …` — the account side of the engineer gate. Everything lands
+/// in `<data-dir>/users.toml`; the console only ever reads it.
+fn users_cmd(command: UsersCmd, dd: &Path) -> bpic_domain::Result<()> {
+    use bpic::users::{Role, UserStore};
+
+    let mut store = UserStore::load(dd)?;
+    match command {
+        UsersCmd::Add {
+            name,
+            role,
+            password_stdin,
+        } => {
+            let role = Role::from_name(&role)
+                .ok_or_else(|| format!("unknown role '{role}' — use 'operator' or 'engineer'"))?;
+            let password = if password_stdin {
+                let mut line = String::new();
+                // Stdin's inherent read_line locks internally — no Read import
+                // needed, and the lock lives exactly this long.
+                std::io::stdin().read_line(&mut line)?;
+                line.trim_end_matches(['\n', '\r']).to_string()
+            } else {
+                // Two prompts, so a mistyped password cannot lock an engineer
+                // out of the very account meant to fix it.
+                let p1 = bpic::users::prompt_password("password: ")?;
+                let p2 = bpic::users::prompt_password("confirm:  ")?;
+                if p1 != p2 || p1.is_empty() {
+                    return Err("passwords differ (or are empty) — nothing was added".into());
+                }
+                p1
+            };
+            store.add(&name, role, &password)?;
+            store.save(dd)?;
+            println!("added {name} ({}) — sign in with L in the console", role.tag());
+        }
+        UsersCmd::Remove { name } => {
+            if store.remove(&name) {
+                store.save(dd)?;
+                println!("removed {name}");
+            } else {
+                println!("no user '{name}' — nothing removed");
+            }
+        }
+        UsersCmd::List => {
+            if store.users.is_empty() {
+                println!("no users yet — add one: bpic users add --name NAME --role engineer");
+            }
+            for u in &store.users {
+                println!("{:<24} {}", u.name, u.role.tag());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Print a report and set the process status from its outcome.
