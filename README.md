@@ -5,10 +5,10 @@ Implements the first engineering increment of `BPIC_Rust_Station_Amkor_Rev5.md` 
 code-level resolutions of review gaps G1–G10 (Rev 5 change log).
 No live I/O exists in this slice beyond `uart-test` — a narrow, allow-listed
 Windows engineering probe (read-only commands only; hard deny-list enforced
-in code) — and `bpic-gui`, a dependency-free native Win32 window that watches
-which WIB/TIB MCUs are online over their per-site serial links. `run` stays
+in code) — and the console's **MCU Links** pane, which watches which WIB/TIB
+MCUs are online over their per-site serial links. `run` stays
 `--mode sim` only. Production modes are deliberately unwired (the CLI rejects
-them).
+them). The console is the only front end: there is no separate GUI.
 
 ## Layout (plan §2 boundaries)
 
@@ -26,9 +26,8 @@ them).
 | `plugin_host` | SDK↔engine version negotiation and envelope schema gating (G1): reject out-of-range workers before any production event | Process management (X2) |
 | `ui_profile` | Layout-safe profile resolution (G5): deterministic column layout — mandatory fields always visible, priority-desc then declaration-order tie-break; presentation-only | Rendering, widgets, Abort rebind |
 | `ui` | **X4:** Ratatui rendering of the resolver's output — read-only view model, snapshot-tested at fixed sizes, minimal safety screen, DUT-ID masking, every condition also carries text (colour is never the only signal) | Terminal I/O, event loop, keybindings, business rules |
-| `app` | `bpic` CLI: `doctor`, `lint`, `run --mode sim`, `replay`, `diff`, `ui-layout`, `ui-preview`, `handler-check`, `uart-log`, `result`, `mcp`, `uart-test` (Windows-only live probe: read-only allow-list + hard deny-list, reuses the `cyg` codec, no recipe/journal/verdict); and `durable` — the preflight → manifest → journaled-append path shared by the CLI, the tests and the MCP tools. Also owns `step` (the recipe step executor), `uart_log` (per-step human-readable log) and `result` (what a run amounted to) | Second sequence engine |
+| `app` | `bpic` CLI: `doctor`, `lint`, `run --mode sim`, `replay`, `diff`, `ui-layout`, `ui-preview`, `handler-check`, `uart-log`, `result`, `mcp`, `uart-test` (Windows-only live probe: read-only allow-list + hard deny-list, reuses the `cyg` codec, no recipe/journal/verdict); and `durable` — the preflight → manifest → journaled-append path shared by the CLI, the tests and the MCP tools. Also owns `step` (the recipe step executor), `uart_log` (per-step human-readable log), `result` (what a run amounted to), the interactive station console (`tui`), and `mcu` — the MCU liveness probe and its `mcu_devices.toml` config (the former standalone `bpic-gui` window was removed; its probe and config live here) | Second sequence engine |
 | `mcp` | **Model Context Protocol over stdio** (JSON-RPC 2.0 framing, the serve loop, the shape of a tool description): hands every call to the `ToolProvider` the application supplies | Station logic, journals, verdicts, any domain type |
-| `gui` | **`bpic-gui` — native Win32 MCU monitor** (Windows-only, zero GUI dependencies: `user32`/`gdi32` via inline FFI): a window listing every configured MCU with a live ONLINE/OFFLINE/LINK ERROR indicator, driven by `mcu_devices.toml` (see below) | Recipes, journals, verdicts, any station logic |
 
 Also: `schemas/event.schema.json` (SDK contract: `sdk_version`, dual-clock fields,
 `trace_evicted`, `storage_refused`, and the step-identity kinds `step_begin` /
@@ -52,20 +51,28 @@ cargo run -p bpic -- tui --replay /tmp/j.jsonl     # console, read-only journal
 cargo run -p bpic -- tui --recipe my.yaml          # console, explicit recipe
 ```
 
-In the console — **vim keymap**: `h`/`l` pane left/right (Dashboard,
-Events, UART, Result, Recipe, **MCU Links**) · `j`/`k` down/up · `d`/`u`
-half-page · `gg`/`G` top/bottom · `f` follow · `v` visual mode (`j`/`k`
-extend the selection, `y` yanks the selected lines to the system
-clipboard, `Esc` returns to normal) · `Esc` closes help / leaves visual —
-only `q` quits · `m` jumps to MCU Links · `r` run · `s` cycle scenario ·
-`x` reset board · `?` help. Arrow keys work side by side with everything:
-`↑`/`↓` = `j`/`k`, `←`/`→` = `h`/`l` (pane switching included in visual
-mode's neighbours).
+In the console — **vim keymap**: `r` run the recipe on all sites (SIM,
+streamed live) · `s` cycle scenario · `x` reset the board · `A` abort an
+in-flight run (cooperative, observed at step boundaries so the journal never
+records a half step — and its journal is still written) · `/` filter sites
+(display only, never machine state; `Esc` clears) · `1`–`6` jump to a pane
+(Dashboard, Events, UART, Result, Recipe, **MCU Links**) · `m` MCU links ·
+`h`/`l` pane left/right · `j`/`k` down/up · `d`/`u` half-page · `gg`/`G`
+top/bottom · `f` follow · `Enter` site detail (when the detail pane is folded
+away on a narrow terminal, < 100 cols) · `F2` station health · `F3`
+engineering trace (the raw event journal — the audit view) · `v` visual mode
+(`j`/`k` extend the selection, `y` yanks the selected lines to the system
+clipboard) · `?`/`F1` help · `Esc` closes help / overlay / leaves visual mode
+— never quits; only `q` (or Ctrl+C) quits, and while a run is in flight the
+first press only arms the quit (the journal is written when the run finishes).
+Arrow keys work side by side with everything: `↑`/`↓` = `j`/`k`, `←`/`→` =
+`h`/`l`.
 
 **MCU Links pane**: one row per WIB/TIB serial link — `ONLINE` / `OFFLINE` /
 `LINK ERROR`, last-online age, and the evidence line — probed with the same
-`_done` contract as the standalone `bpic-gui` (shared code, so the two
-surfaces can never disagree about what ONLINE means). The device list comes
+`_done` contract the firmware and the Trantest/CYG drivers use (the probe
+lives in `app::mcu`; the former standalone `bpic-gui` window was removed, so
+there is exactly one definition of what ONLINE means). The device list comes
 from `mcu_devices.toml` (next to the exe, else cwd; a sample is written on
 first run) and editing it hot-reloads the pane. Live serial probing runs on
 the Windows station PC; elsewhere the rows are honestly labelled `NOT
@@ -81,7 +88,7 @@ Finished runs write `bpic-tui-<run_id>.jsonl`, which `replay`/`result`/
 `uart-log` read back unchanged.
 
 ```sh
-cargo test --workspace          # 185 tests, no network, no I/O outside tempdir
+cargo test --workspace          # 175 tests, no network, no I/O outside tempdir
 cargo run -p bpic -- doctor --profile cyg --read-only
 cargo run -p bpic -- lint examples/recipes/fixture_identity.yaml
 BPIC_EXPECTED_FIXTURE_SN=SIM-FIX-0001 \
@@ -98,17 +105,17 @@ printf 'q\n' | cargo run -p bpic -- run --step ...   # single-step debug (sim)
 cargo run -p bpic -- mcp               # serve MCP over stdio (see below)
 cargo run -p bpic -- uart-test --port COM3          # live read-only probe (Windows)
 cargo run -p bpic -- uart-test --port COM3 --json   # machine-readable probe output
-cargo run -p bpic-gui --release                     # MCU online monitor window (Windows)
 ```
 
-### MCU monitor (`bpic-gui`)
+### MCU Links (`mcu_devices.toml`)
 
-Run the exe directly (or `cargo run -p bpic-gui --release`) and a native
-Win32 window appears listing every configured MCU with a colour indicator:
-**ONLINE** (green — the port answered `_done`), **OFFLINE** (red — silent
-within the timeout), **LINK ERROR** (orange — the port itself could not be
-used: busy, missing, I/O error). Each row also shows the probe evidence
-(bytes/ms or the failure reason) and how long ago the MCU was last online.
+The console's MCU Links pane (`m`, or `6`) lists every configured MCU with a
+state word: **ONLINE** (the port opened and answered `_done`), **OFFLINE**
+(silent within the timeout), **LINK ERROR** (the port itself could not be
+used: busy, missing, I/O error), **NOT PROBED** (no serial access on this
+host — the rows are labelled honestly rather than guessed). Each row also
+shows the probe evidence (bytes/ms or the failure reason) and how long ago
+the MCU was last online.
 
 The device list lives in **`mcu_devices.toml`** next to the exe (a sample is
 auto-created on first run; pass a different path as the first argument). One
@@ -127,14 +134,14 @@ port  = "COM3"
 baud  = 230400            # default; probe_cmd = "tt_info" is the default
 ```
 
-Saving an edit hot-reloads the window within ~2 s — no restart. Each sweep
+Saving an edit hot-reloads the pane within ~2 s — no restart. Each sweep
 opens every link fresh (`CreateFile` per probe, so no stale-response hazard),
 sends `<probe_cmd>\n` (CYG contract: `tt_*` commands are LF-terminated) and
 watches for the `_done` marker — the same detect string the firmware and the
 Trantest/CYG drivers use. Presence is **not** read from `tt_brddetect`: per
 firmware analysis `board_detect=0/1` answers "DUT seated?", not board
 inventory; each TIB/site has its own serial link (Trantest `GeneralConfig`
-layout), and the link that answers is the one that is online. The monitor is
+layout), and the link that answers is the one that is online. The probe is
 read-only by construction — it only ever sends the configured probe command
 and holds no write path.
 
@@ -302,8 +309,13 @@ covered by the Wine check above rather than by pretending a cross-test passed.
 - Limits, bins, calibration values — they come from the signed station profile (R0 input);
   nothing is hardcoded. Socket count is **not** assumed (8 vs 16 unresolved, cross-check D3).
 - Python plugin process supervision, handler I/O, factory delivery (X2/X3 gates).
-- TUI *interaction* (X4): `ui` renders, `app` will own the terminal event loop.
-  No input handling, no abort rebind, no live control from the UI.
+- TUI *interaction* (X4): the `ui` crate is a pure renderer — it takes a view +
+  profile and draws; it has no input handling and no live control. The `app`
+  crate owns the terminal event loop and the console keymap, but every control
+  it exposes (run, abort `A`, filter `/`) acts on the **simulated** station
+  only: abort is a SIM-run disposition written to the journal, never a hardware
+  interlock, and live serial/GPIB/instrument control stays gated on C1/HIL
+  approval.
 
 ## Known deviations / follow-ups
 
