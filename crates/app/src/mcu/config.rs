@@ -1,10 +1,18 @@
-//! Device configuration for the station's MCU links: how many serial links
-//! the PC owns, and how each one is reached.
+//! Device configuration for the station's MCU links: how many links the PC
+//! owns, and how each one is reached — a serial COM port or a LAN/IP
+//! endpoint (`transport = "serial" | "tcp"`).
 //!
 //! The file is TOML (already a workspace dependency) and lives next to the
-//! exe by default (`mcu_devices.toml`). One `[[mcu]]` entry == one serial
-//! link the PC owns; the entry count *is* the configured link count. Saving
+//! exe by default (`mcu_devices.toml`). One `[[mcu]]` entry == one link the
+//! PC owns; the entry count *is* the configured link count. Saving
 //! an edit hot-reloads the console (no restart).
+//!
+//! Why `transport` exists (audit F6 —
+//! `docs/BPIC_CYG_Wire_Audit_and_Transports.md` §4): the fixture's wire
+//! contract is transport-agnostic — the vendor runs one device API over
+//! serial, TCP and ZMQ (`ZmqDevice.lua:31-35`) — so a station may reach the
+//! same fixture over LAN when no COM cable is attached. The wire bytes do
+//! not change; only the open story does.
 //!
 //! Station wiring: software → PC → COM3 → **one WIB → many TIBs**. The WIB
 //! on COM3 is therefore the PC's one serial link; the TIBs sit *behind* the
@@ -45,16 +53,30 @@ impl Default for DeviceSec {
     }
 }
 
-/// One `[[mcu]]` entry: one serial link the PC owns — on this station the
-/// WIB on COM3 (the TIBs behind it are not PC ports and get no entries).
+/// One `[[mcu]]` entry: one link the PC owns — on this station the WIB on
+/// COM3 (the TIBs behind it are not PC ports and get no entries). The link
+/// is reached over `transport`: a serial COM port (default) or a LAN/IP
+/// endpoint (`tcp`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McuEntry {
-    /// Display name, e.g. `WIB`, `MLB10` (falls back to the port if empty).
+    /// Display name, e.g. `WIB` (falls back to the endpoint if empty).
     #[serde(default)]
     pub label: String,
     /// Serial port name; a bare `COM3` is auto-prefixed to `\\.\COM3`.
+    /// Empty for `transport = "tcp"` entries (there is no COM port).
+    #[serde(default)]
     pub port: String,
-    /// Baud rate (230400 is the verified fixture rate).
+    /// How the link is reached: `"serial"` (a COM port on this PC) or
+    /// `"tcp"` (a LAN/IP endpoint — `ip:port`). Anything else is refused at
+    /// load: unknown vocabulary is an error, never a guess.
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    /// `ip:port` endpoint; required when `transport = "tcp"`, ignored for
+    /// serial. The vendor's own addressing scheme is the same shape
+    /// (`ZmqDevice.lua:75` documents `"127.0.0.1:7601"` for its tcp type).
+    #[serde(default)]
+    pub address: String,
+    /// Baud rate (230400 is the verified fixture rate). Ignored for tcp.
     #[serde(default = "default_baud")]
     pub baud: u32,
     /// Read-only probe command; the reply must contain `_done`.
@@ -67,18 +89,71 @@ fn default_baud() -> u32 {
     230_400
 }
 
+fn default_transport() -> String {
+    "serial".to_string()
+}
+
 fn default_probe_cmd() -> String {
     "tt_info".to_string()
 }
 
 impl McuEntry {
-    /// Label for display; empty labels fall back to the port name.
+    /// Label for display; empty labels fall back to the endpoint.
     pub fn display_label(&self) -> String {
         if self.label.is_empty() {
-            self.port.clone()
+            self.link_ref()
         } else {
             self.label.clone()
         }
+    }
+
+    /// The endpoint as the operator knows it: `COM3` for serial,
+    /// `tcp://192.168.1.10:7000` for LAN. What the MCU pane and the run
+    /// report show as "the link".
+    pub fn link_ref(&self) -> String {
+        match self.transport.as_str() {
+            "tcp" => format!("tcp://{}", self.address),
+            _ => self.port.clone(),
+        }
+    }
+
+    /// Endpoint plus the settings that matter for it, for the run report:
+    /// `COM3 @ 230400` for serial, `tcp://ip:port` for LAN (baud is a serial
+    /// concept; a socket has none).
+    pub fn link_summary(&self) -> String {
+        match self.transport.as_str() {
+            "tcp" => self.link_ref(),
+            _ => format!("{} @ {}", self.port, self.baud),
+        }
+    }
+
+    /// Validate one entry. `load` runs this over the whole file so a broken
+    /// endpoint is an error at load time — the console says why, and no run
+    /// ever inherits a half-typed transport.
+    pub fn validate(&self, index: usize) -> Result<(), String> {
+        let where_ = format!("mcu entry #{} ({})", index + 1, self.display_label());
+        match self.transport.as_str() {
+            "serial" => {
+                if self.port.is_empty() {
+                    return Err(format!(
+                        "{where_}: transport 'serial' needs a port (e.g. COM3)"
+                    ));
+                }
+            }
+            "tcp" => {
+                if self.address.is_empty() {
+                    return Err(format!(
+                        "{where_}: transport 'tcp' needs an address (ip:port)"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "{where_}: unknown transport '{other}' (supported: serial, tcp)"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -110,10 +185,14 @@ pub const SAMPLE_CONFIG: &str = r#"# bpic station console — MCU device configu
 # TIB addressing through the WIB stays unscripted until verified frames
 # exist.)
 #
-# Number of [[mcu]] entries = number of serial links the console watches.
-# Each entry is ONE serial link: the port is opened, `<probe_cmd>\n` is sent,
-# and the MCU counts as ONLINE when the reply contains '_done' (the CYG
+# Number of [[mcu]] entries = number of links the console watches.
+# Each entry is ONE link: it is opened over its transport, `<probe_cmd>\n` is
+# sent, and the MCU counts as ONLINE when the reply contains '_done' (the CYG
 # contract marker). Save this file and the console reloads it automatically.
+#
+# Transport: "serial" (default — a COM port on this PC) or "tcp" (a LAN/IP
+# endpoint, ip:port). The wire bytes are identical either way; the vendor's
+# own device layer runs one API over tcp/serial/zmq (ZmqDevice.lua).
 
 [device]
 name = "BPIC WIB station"
@@ -126,13 +205,30 @@ label = "WIB"
 port  = "COM3"
 baud  = 230400
 # probe_cmd = "tt_info"   # optional; the default probe command
+#
+# LAN/IP fixture link — ONLY if this station actually has one (confirmed with
+# whoever wired the fixture; never invent an endpoint). It replaces `port`
+# and `baud`:
+# [[mcu]]
+# label = "WIB-LAN"
+# transport = "tcp"
+# address = "192.168.1.10:7000"   # ip:port of the fixture endpoint
 "#;
 
 /// Parse the config file. Errors are strings meant for the console status.
+///
+/// Beyond TOML syntax, every entry is validated (transport vocabulary,
+/// required endpoint fields): a half-typed config must fail loudly at load,
+/// not silently mis-probe a run.
 pub fn load(path: &Path) -> Result<DeviceConfig, String> {
     let text =
         fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    toml::from_str(&text).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))
+    let cfg: DeviceConfig =
+        toml::from_str(&text).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
+    for (i, entry) in cfg.mcu.iter().enumerate() {
+        entry.validate(i)?;
+    }
+    Ok(cfg)
 }
 
 /// Load the config, creating the sample file when it does not exist yet.
@@ -213,6 +309,63 @@ baud = 115200
     fn empty_label_falls_back_to_port() {
         let cfg: DeviceConfig = toml::from_str("[[mcu]]\nport = \"COM9\"\n").unwrap();
         assert_eq!(cfg.mcu[0].display_label(), "COM9");
+    }
+
+    #[test]
+    fn transport_defaults_to_serial_and_tcp_entries_parse() {
+        let cfg: DeviceConfig = toml::from_str(
+            r#"
+[[mcu]]
+label = "WIB"
+port = "COM3"
+
+[[mcu]]
+label = "WIB-LAN"
+transport = "tcp"
+address = "192.168.1.10:7000"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.mcu[0].transport, "serial", "old configs stay serial");
+        assert_eq!(cfg.mcu[0].link_ref(), "COM3");
+        assert_eq!(cfg.mcu[0].link_summary(), "COM3 @ 230400");
+        assert_eq!(cfg.mcu[1].transport, "tcp");
+        assert_eq!(cfg.mcu[1].link_ref(), "tcp://192.168.1.10:7000");
+        assert_eq!(cfg.mcu[1].link_summary(), "tcp://192.168.1.10:7000");
+        assert!(cfg.mcu[1].port.is_empty(), "a tcp entry has no COM port");
+    }
+
+    #[test]
+    fn load_refuses_unknown_transport_and_missing_endpoints() {
+        let dir = std::env::temp_dir().join("bpic_mcu_cfg_test_transport");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Unknown vocabulary is an error, never a guess.
+        let path = dir.join("bad_transport.toml");
+        fs::write(
+            &path,
+            "[[mcu]]\nlabel = \"X\"\ntransport = \"zeromq\"\nport = \"COM3\"\n",
+        )
+        .unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(err.contains("unknown transport 'zeromq'"), "got: {err}");
+        assert!(err.contains("supported: serial, tcp"), "got: {err}");
+
+        // tcp without an address cannot be opened — refuse at load.
+        let path = dir.join("tcp_no_address.toml");
+        fs::write(&path, "[[mcu]]\nlabel = \"X\"\ntransport = \"tcp\"\n")
+        .unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(err.contains("needs an address"), "got: {err}");
+
+        // serial without a port — same story.
+        let path = dir.join("serial_no_port.toml");
+        fs::write(&path, "[[mcu]]\nlabel = \"X\"\nport = \"\"\n").unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(err.contains("needs a port"), "got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -547,10 +547,10 @@ mod tests {
 
     #[test]
     fn a_live_mode_request_is_refused_with_its_reason_before_anything_is_created() {
-        // Off Windows the live-transport refusal fires; on Windows the run
-        // gets as far as the device config and refuses there. Either way the
-        // refusal names the reason and creates nothing — a refused run leaves
-        // no journal claiming it started.
+        // The device config decides how (and whether) the fixture is reached,
+        // so it is read first on every platform: with no config there, the
+        // refusal names the missing file — and creates nothing. A refused run
+        // leaves no journal claiming it started.
         let dir =
             std::env::temp_dir().join(format!("bpic-tools-mode-online-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -562,11 +562,38 @@ mod tests {
             mode_gate_req(&recipe, &journal, "online", Some(&devices), durable::StepMode::Run);
         let err = run(req).unwrap_err();
         let msg = err.to_string();
-        if cfg!(windows) {
-            assert!(msg.contains("mcu_devices.toml"), "{msg}");
-        } else {
-            assert!(msg.contains("only on Windows"), "{msg}");
-        }
+        assert!(msg.contains("mcu_devices.toml"), "{msg}");
+        assert!(!journal.exists(), "a refused run must not create a journal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Off Windows the serial transport has no backend; the refusal must say
+    /// so AND point at the LAN/IP alternative (audit F6: the transport is a
+    /// config statement, not a platform dead end). Gated because on Windows
+    /// the serial arm would open a real COM port — CI stays hardware-free.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_serial_live_request_off_windows_points_at_the_tcp_alternative() {
+        let dir = std::env::temp_dir().join(format!(
+            "bpic-tools-mode-serial-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recipe = dir.join("no-such-recipe.yaml");
+        let journal = dir.join("never.jsonl");
+        let devices = dir.join("mcu_devices.toml");
+        std::fs::write(
+            &devices,
+            "[[mcu]]\nlabel = \"WIB\"\nport = \"COM3\"\n",
+        )
+        .unwrap();
+        let req =
+            mode_gate_req(&recipe, &journal, "online", Some(&devices), durable::StepMode::Run);
+        let err = run(req).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Windows UART backend"), "{msg}");
+        assert!(msg.contains("transport = \"tcp\""), "the refusal offers the alternative: {msg}");
         assert!(!journal.exists(), "a refused run must not create a journal");
         let _ = std::fs::remove_dir_all(&dir);
     }

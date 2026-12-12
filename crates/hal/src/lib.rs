@@ -5,6 +5,13 @@ use bpic_domain::identity::{ChipIdentity, FixtureIdentity};
 use bpic_domain::Result;
 
 /// Raw byte transport for one fixture MCU port. One owner per port.
+///
+/// Implementations: [`windows::WinUartPort`] (serial COM, Windows) and
+/// [`tcp::TcpLink`] (LAN/IP socket, any platform). The trait is the byte
+/// contract only — the wire protocol lives in `crates/cyg`, transport-agnostic
+/// (audit F6: the vendor runs one device API over tcp/serial/zmq,
+/// `ZmqDevice.lua:31-35`). Each implementation states its own `purge_input`
+/// semantics.
 pub trait UartPort {
     /// Write exact bytes; the implementation must not add/strip newlines
     /// (plan §1: preserve UART bytes, never apply OS newline conversion).
@@ -48,3 +55,7 @@ impl Adapter {
 /// dependency-free, one owner per handle.
 #[cfg(windows)]
 pub mod windows;
+
+/// TCP [`UartPort`] implementation (`ip:port` endpoints, any platform): the
+/// LAN/IP transport for fixtures behind a device server. Byte-exact, std-only.
+pub mod tcp;

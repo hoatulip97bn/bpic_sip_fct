@@ -208,9 +208,9 @@ service mesh nội bộ — ghi nhận, không mô phỏng).
   (frame text nhỏ, tránh Nagle), read timeout = poll slice → `WouldBlock/TimedOut` ⇒ `Ok(empty)` (vòng lặp
   poll của `uart_test::exchange` giữ nguyên), EOF ⇒ error "peer closed".
 - **Purge semantics riêng từng transport** (house rule): serial = `DiscardInBuffer` (kernel drop); TCP =
-  **drain** — đọc hết byte đã về nhưng chưa đọc trong bounded budget, vì TCP không có lệnh "discard kernel
-  buffer". Byte còn trên dây (chưa tới) không recall được — cùng class race với serial purge; ghi nhận trong
-  doc của `TcpLink::purge_input`.
+  **drain non-blocking** — đọc-and-drop hết byte đã về nhưng chưa đọc (socket chuyển non-blocking tới khi
+  quiet, rồi restore), vì TCP không có lệnh "discard kernel buffer". Byte còn trên dây (chưa tới) không
+  recall được — cùng class race với serial purge; ghi nhận trong doc của `TcpLink::purge_input`.
 - **`open_fixture_port`** branch theo transport: `serial` → WinUartPort (Windows) / từ chối OS khác kèm gợi ý
   `transport = "tcp"`; `tcp` → TcpLink (**mọi OS** — online-over-LAN không còn Windows-only).
 - **MCU poll**: opener inject đổi từ `Fn(&UartConfig)` → `Fn(&McuEntry)` để branch transport; row hiển thị

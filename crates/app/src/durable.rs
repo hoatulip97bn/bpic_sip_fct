@@ -209,12 +209,10 @@ pub fn write_run(req: RunRequest<'_>) -> Result<RunReport> {
             }
         };
         let (port, entry) = crate::live::open_fixture_port(devices)?;
-        fixture_link = Some(format!(
-            "{} ({} @ {})",
-            entry.display_label(),
-            entry.port,
-            entry.baud
-        ));
+        // The link as the operator knows it: "WIB (COM3 @ 230400)" for a
+        // serial fixture, "WIB-LAN (tcp://ip:port)" for a LAN one — the run
+        // report must name the endpoint the bytes actually went to.
+        fixture_link = Some(format!("{} ({})", entry.display_label(), entry.link_summary()));
         live_port = Some(port);
     }
 

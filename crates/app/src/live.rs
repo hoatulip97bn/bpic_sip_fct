@@ -81,24 +81,53 @@ const WIRE_INFO: &str = "tt_info";
 /// WIB first, and the vendor's FCT runs against one fixture. The entry travels
 /// back so the run report can name the link it used.
 ///
-/// Refuses, with a reason, when the platform has no live transport, the
-/// config is missing or unreadable, or it declares no device: a run that
+/// The entry's `transport` decides how the link is opened: `serial` (a COM
+/// port, Windows backend) or `tcp` (a LAN/IP endpoint, any platform — audit
+/// F6: the fixture's wire contract is transport-agnostic, so a station
+/// without a COM cable can still run against a device server on the LAN).
+///
+/// Refuses, with a reason, when the config is missing or unreadable, declares
+/// no device, or the declared transport cannot be opened here: a run that
 /// cannot reach a fixture must say so, and never guess a port.
 pub fn open_fixture_port(devices: &Path) -> Result<(Box<dyn UartPort>, McuEntry)> {
     open_fixture_port_cfg(devices)
 }
 
-#[cfg(windows)]
 fn open_fixture_port_cfg(devices: &Path) -> Result<(Box<dyn UartPort>, McuEntry)> {
-    use bpic_hal::windows::{UartConfig, WinUartPort};
     let cfg = crate::mcu::config::load(devices)?;
-    let entry = cfg.mcu.first().cloned().ok_or_else(|| {
-        format!(
+    let Some(entry) = cfg.mcu.first().cloned() else {
+        return Err(format!(
             "no [[mcu]] device declared in {}; configure the fixture link before a live run",
             devices.display()
         )
-        .into()
-    })?;
+        .into());
+    };
+    open_entry(&entry)
+}
+
+/// Open one configured entry over its declared transport.
+///
+/// `config::load` has already refused unknown vocabulary, so the catch-all
+/// arm below is belt-and-braces for a hand-built entry (e.g. a test):
+/// an unknown transport is a refusal, never a silent downgrade to serial.
+fn open_entry(entry: &McuEntry) -> Result<(Box<dyn UartPort>, McuEntry)> {
+    match entry.transport.as_str() {
+        "tcp" => {
+            let link = bpic_hal::tcp::TcpLink::connect(&entry.address)?;
+            Ok((Box::new(link), entry.clone()))
+        }
+        "serial" => open_serial(entry),
+        other => Err(format!(
+            "unknown transport '{other}' for link '{}'; supported: serial, tcp",
+            entry.display_label()
+        )
+        .into()),
+    }
+}
+
+#[cfg(windows)]
+fn open_serial(entry: &McuEntry) -> Result<(Box<dyn UartPort>, McuEntry)> {
+    use bpic_hal::windows::{UartConfig, WinUartPort};
     let port = WinUartPort::open(&UartConfig {
         port_name: entry.port.clone(),
         baud: entry.baud,
@@ -106,12 +135,16 @@ fn open_fixture_port_cfg(devices: &Path) -> Result<(Box<dyn UartPort>, McuEntry)
         // session had them.
         ..Default::default()
     })?;
-    Ok((Box::new(port), entry))
+    Ok((Box::new(port), entry.clone()))
 }
 
 #[cfg(not(windows))]
-fn open_fixture_port_cfg(_devices: &Path) -> Result<(Box<dyn UartPort>, McuEntry)> {
-    Err("mode 'online' needs the live UART transport (bpic_hal::windows::WinUartPort), which exists only on Windows".into())
+fn open_serial(entry: &McuEntry) -> Result<(Box<dyn UartPort>, McuEntry)> {
+    Err(format!(
+        "mode 'online' over transport 'serial' needs the Windows UART backend (bpic_hal::windows::WinUartPort); on this platform declare transport = \"tcp\" with the fixture endpoint's ip:port (link '{}')",
+        entry.display_label()
+    )
+    .into())
 }
 
 /// A step backend bound to an opened fixture MCU port.
