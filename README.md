@@ -6,10 +6,12 @@ code-level resolutions of review gaps G1–G10 (Rev 5 change log).
 No live I/O exists in this slice beyond `uart-test` — a narrow, allow-listed
 Windows engineering probe (read-only commands only; hard deny-list enforced
 in code) — and the console's **MCU Links** pane, which watches the station's
-serial link — on this station the WIB on COM3; the many TIBs sit behind the
+fixture link — on this station the WIB on COM3; the many TIBs sit behind the
 WIB and are not PC ports. `run` defaults to
-`--mode sim`; `--mode online` (Windows) runs the same recipe against the
-fixture link declared in `mcu_devices.toml` — the console itself stays SIM
+`--mode sim`; `--mode online` runs the same recipe against the fixture link
+declared in `mcu_devices.toml` — a serial COM link needs Windows, a LAN/IP
+link (`transport = "tcp"`) works on any platform (the fixture's wire
+contract is transport-agnostic; audit F6). The console itself stays SIM
 until live runs are wired into its worker (the MCU poll sweep owns each port
 during a sweep). Production modes beyond these are deliberately unwired (the
 CLI rejects them). The console is the only front end: there is no separate
@@ -22,8 +24,8 @@ GUI.
 | `domain` | Event envelope (`schema_version` 1, `sdk_version`, dual-clock fields), identities, verdict vocabulary + `SortPermission`, idempotency keys, payload digests, `ClockObserver` (G6) | Device I/O |
 | `flow` | Recipe YAML → typed IR compiler + lint; `deny_unknown_fields`, rejects unsupported steps | Device commands |
 | `runtime` | Station lifecycle state machine with explicit transition table (`Hold`/`Abort`/`Quarantine` branches); **permission-gated `SortAck`** (G3) | UI, vendor limits |
-| `hal` | Capability traits (`UartPort`, `IdentitySource`); byte-exact transport contract; **Windows raw-Win32 `WinUartPort` (`cfg(windows)`, zero dependencies: CreateFile/Read/Write + DCB/COMMTIMEOUTS, poll-style reads, one owner per handle)** | Verdicts |
-| `cyg` | CYG frame codec: CRLF requests, configurable completion markers (`_done`, `fixture_done`, `calibration_done` — P1 evidence, cross-check D5), incremental reader with overflow reset | Verdicts, MES |
+| `hal` | Capability traits (`UartPort`, `IdentitySource`); byte-exact transport contract; **Windows raw-Win32 `WinUartPort` (`cfg(windows)`, zero dependencies: CreateFile/Read/Write + DCB/COMMTIMEOUTS, poll-style reads, one owner per handle)** and **`tcp::TcpLink` (LAN/IP socket, any platform, std-only; its own non-blocking-drain purge semantics — audit F6)** | Verdicts |
+| `cyg` | CYG frame codec: LF-terminated requests (the vendor contract — `SendDetectString = "\n"`, audit F1), configurable completion markers (`_done`, `fixture_done`, `calibration_done` — P1 evidence, cross-check D5), incremental reader with overflow reset | Verdicts, MES |
 | `tt` | TT frame codec: LF requests, `fixture_done`, prefix/value extraction | Verdicts |
 | `sim` | Deterministic scripted fixture with fault scenarios: ok / missing-suffix / wrong-fixture / partial-frame | Live devices |
 | `station_io` | Append-only JSONL journal (**durable by default: open+flush+`sync_all` per append (X1); buffered only for sim/replay/tests**), replay with schema validation, idempotency dedupe; **`StoragePolicy` free-disk fail-closed check (G2) with the real `OsProbe` (`statvfs`) recording which probe answered, `TraceSpool` per-run cap + station quota with protected-outbox eviction (G9), and `RuntimeManifest` write/read with schema version + bundle digests (G1/G7)** | Plugin code, terminal I/O |
@@ -101,7 +103,7 @@ salted SHA-256 hashes (file chmod 600 on unix), and a sign-in deliberately
 never survives a restart — a privileged session that outlived a reboot would
 be an unattended engineer seat.
 
-**MCU Links pane**: one row per serial link the PC owns — on this station
+**MCU Links pane**: one row per link the PC owns — on this station
 that is the WIB on COM3 (the many TIBs sit behind the WIB and are not PC
 ports) — `ONLINE` / `OFFLINE` / `LINK ERROR`, last-online age, and the
 evidence line — probed with the same
@@ -109,7 +111,7 @@ evidence line — probed with the same
 lives in `app::mcu`; the former standalone `bpic-gui` window was removed, so
 there is exactly one definition of what ONLINE means). The device list comes
 from `mcu_devices.toml` (next to the exe, else cwd; a sample is written on
-first run) and editing it hot-reloads the pane. Live serial probing runs on
+first run) and editing it hot-reloads the pane. Live probing runs on
 the Windows station PC; elsewhere the rows are honestly labelled `NOT
 PROBED`. The header carries a compact `mcu <online>/<total>` count at all
 times.
@@ -123,7 +125,7 @@ Finished runs write `bpic-tui-<run_id>.jsonl`, which `replay`/`result`/
 `uart-log` read back unchanged.
 
 ```sh
-cargo test --workspace          # 248 tests, no network, no I/O outside tempdir
+cargo test --workspace          # 255 tests, no network, no I/O outside tempdir + loopback
 cargo run -p bpic -- doctor --profile cyg --read-only
 cargo run -p bpic -- lint examples/recipes/fixture_identity.yaml
 cargo run -p bpic -- lint examples/recipes/mcu_info_selftest.yaml
@@ -133,7 +135,7 @@ BPIC_EXPECTED_FIXTURE_SN=SIM-FIX-0001 \
   cargo run -p bpic -- run --mode sim --scenario ok \
     --recipe examples/recipes/fixture_identity.yaml --journal /tmp/j.jsonl
 cargo run -p bpic -- run --mode online \
-    --recipe examples/recipes/mcu_info_selftest.yaml  # Windows; link from mcu_devices.toml
+    --recipe examples/recipes/mcu_info_selftest.yaml  # serial: Windows; LAN/IP (transport = "tcp"): any platform; link from mcu_devices.toml
 cargo run -p bpic -- replay /tmp/j.jsonl
 cargo run -p bpic -- diff /tmp/j.jsonl /tmp/j2.jsonl
 cargo run -p bpic -- ui-layout examples/ui.toml --width 80
@@ -159,7 +161,7 @@ the MCU was last online.
 
 The device list lives in **`mcu_devices.toml`** next to the exe (a sample is
 auto-created on first run; pass a different path as the first argument). One
-`[[mcu]]` entry = one serial link the PC owns. The station wiring is
+`[[mcu]]` entry = one link the PC owns. The station wiring is
 software → PC → COM3 → **one WIB → many TIBs**: the WIB is the PC's one
 link, and the TIBs behind it are not PC serial ports, so they get no
 entries:
@@ -176,8 +178,24 @@ port  = "COM3"
 baud  = 230400            # default; probe_cmd = "tt_info" is the default
 ```
 
+**Transport** — each entry declares how its link is reached:
+`transport = "serial"` (default; a COM port, Windows backend) or
+`transport = "tcp"` with `address = "ip:port"` (a LAN/IP endpoint — for a
+fixture behind a device server, or any station without a COM cable). The
+wire bytes are identical either way (the vendor runs one device API over
+tcp/serial/zmq — `ZmqDevice.lua`; audit F6), and an unknown transport is
+refused at load, never guessed. A `tcp` entry has no `port`/`baud`:
+
+```toml
+[[mcu]]
+label = "WIB-LAN"
+transport = "tcp"
+address = "192.168.1.10:7000"   # only if this station actually has one
+```
+
 Saving an edit hot-reloads the pane within ~2 s — no restart. Each sweep
-opens every link fresh (`CreateFile` per probe, so no stale-response hazard),
+opens every link fresh (`CreateFile` per probe for serial, a fresh TCP
+connection for `tcp` entries — either way no stale-response hazard),
 sends `<probe_cmd>\n` (CYG contract: `tt_*` commands are LF-terminated) and
 watches for the `_done` marker — the same detect string the firmware and the
 Trantest/CYG drivers use. Presence is **not** read from `tt_brddetect`: per
