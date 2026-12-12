@@ -789,14 +789,14 @@ fn draw_recipe(app: &App, f: &mut Frame, area: Rect) {
 /// alert on top, the status message and key hints below.
 fn draw_footer(app: &App, f: &mut Frame, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
-    f.render_widget(Paragraph::new(yield_line(app)), rows[0]);
+    f.render_widget(Paragraph::new(yield_line(app, area.width)), rows[0]);
     draw_status(app, f, rows[1]);
 }
 
 /// Footer line 1: yield with denominators + the oldest alert. Retest/final
 /// need FT1/RT1/RT2 lineage and uploads need an outbox — neither exists in
 /// SIM, so they read as absent, never as a misleading zero.
-fn yield_line(app: &App) -> Line<'static> {
+fn yield_line(app: &App, width: u16) -> Line<'static> {
     let (pass, ran) = app.yield_stats();
     let mut spans = vec![Span::styled(
         format!(" tested {ran}"),
@@ -815,10 +815,19 @@ fn yield_line(app: &App) -> Line<'static> {
         Style::default().fg(Color::DarkGray),
     ));
     match oldest_alert(app) {
-        Some(alert) => spans.push(Span::styled(
-            format!("  ·  alert: {alert}"),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )),
+        Some(alert) => {
+            // The row is one line tall: a long alert is truncated with an
+            // ellipsis instead of wrapping, which would clip the rest of the
+            // line away. The alert keeps its place — it is the oldest fault
+            // an operator must not miss — but never at the cost of the row.
+            let prefix = "  ·  alert: ".chars().count() as u16;
+            let used = spans.iter().map(|s| s.width()).sum::<usize>() as u16;
+            let room = width.saturating_sub(used + prefix).max(4) as usize;
+            spans.push(Span::styled(
+                format!("  ·  alert: {}", ellipsize(&alert, room)),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+        }
         None => spans.push(Span::styled(
             "  ·  no alerts",
             Style::default().fg(Color::DarkGray),
@@ -860,10 +869,14 @@ fn oldest_alert(app: &App) -> Option<String> {
     })
 }
 
-/// Status message + key hints, or the filter prompt while `/` is typing. The
-/// hints are most-frequent-first and drop from the right (least frequent)
-/// until the line fits — `?:help` and `q:quit` are last, so a narrow terminal
-/// keeps the actions that matter and the status message is never pushed off.
+/// Status message + key hints, or the filter prompt while `/` is typing.
+///
+/// The row is one line tall, so nothing on it may wrap: a wrapped half is
+/// clipped, and that is how a long notification used to take the guidelines
+/// with it. Instead the message and the filter each yield room — truncated
+/// with an ellipsis — to the furniture beside them: the most frequent hint
+/// (and behind it, as width allows, the rest, least-frequent-first dropped),
+/// or the fixed apply/clear prompt while filtering.
 fn draw_status(app: &App, f: &mut Frame, area: Rect) {
     let mut spans = Vec::new();
     let mut used = 0u16;
@@ -875,18 +888,19 @@ fn draw_status(app: &App, f: &mut Frame, area: Rect) {
         used += tag.width() as u16;
         spans.push(tag);
     }
-    let status = Span::styled(
-        format!(" {} ", app.status),
-        Style::default().fg(Color::Black).bg(Color::Gray),
-    );
-    used += status.width() as u16;
-    spans.push(status);
 
     if app.filtering {
         // While typing a filter the prompt replaces the hints: navigation
-        // hints are not what someone mid-filter needs.
+        // hints are not what someone mid-filter needs. The apply/clear prompt
+        // is fixed furniture on this row, so the filter text yields room to
+        // it instead of wrapping the prompt away.
+        let fixed = " /".chars().count() as u16
+            + 1 // the block cursor
+            + 1 // trailing space before the prompt
+            + "  Enter:apply  Esc:clear".chars().count() as u16;
+        let room = area.width.saturating_sub(used + fixed).max(4) as usize;
         spans.push(Span::styled(
-            format!(" /{}\u{2588} ", app.filter),
+            format!(" /{}\u{2588} ", ellipsize(&app.filter, room)),
             Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
         ));
         spans.push(Span::styled(
@@ -894,6 +908,24 @@ fn draw_status(app: &App, f: &mut Frame, area: Rect) {
             Style::default().fg(Color::DarkGray),
         ));
     } else {
+        // The status keeps the guidelines visible: it is truncated with an
+        // ellipsis, and the most frequent hint always keeps its room, so a
+        // long message can never cover the keys.
+        let reserve = hint_strings(app)
+            .first()
+            .map(|h| h.chars().count() as u16 + 2)
+            .unwrap_or(0);
+        let room = area
+            .width
+            .saturating_sub(used + reserve + 2 + 2)
+            .max(4) as usize;
+        let status = Span::styled(
+            format!(" {} ", ellipsize(&app.status, room)),
+            Style::default().fg(Color::Black).bg(Color::Gray),
+        );
+        used += status.width() as u16;
+        spans.push(status);
+
         let mut hints = String::new();
         for h in hint_strings(app) {
             let candidate = if hints.is_empty() {
@@ -1158,5 +1190,54 @@ mod tests {
         let last = SITE_COLS.len() - 1;
         assert!(fit_columns(200).contains(&last), "NOTE should show when wide");
         assert!(!fit_columns(20).contains(&last), "NOTE should fold when narrow");
+    }
+
+    /// The notification must never take the guidelines with it: the footer row
+    /// is one line tall, so a long status is truncated with an ellipsis and
+    /// the most frequent hint keeps its room. (A wrapped status used to clip
+    /// the whole hint line away — the report this test pins.)
+    #[test]
+    fn a_long_status_never_hides_the_key_hints() {
+        let mut app = App::new("R1", 4, "run-snap");
+        app.status = String::from(
+            "run complete — journal: /tmp/bpic-journals/site-0/run-R-LOCAL/bpic-journal.jsonl",
+        );
+        let rows = render(&mut app, 60, 12);
+        let footer = rows[rows.len() - 1].as_str();
+        assert!(
+            footer.contains('…'),
+            "a status wider than the row must be truncated, got: {footer}"
+        );
+        assert!(
+            footer.contains("r:run"),
+            "the first hint must survive a long status, got: {footer}"
+        );
+    }
+
+    /// The apply/clear prompt is fixed furniture on the same one-line row: a
+    /// long filter yields room to it instead of wrapping the prompt away.
+    #[test]
+    fn a_long_filter_keeps_the_apply_prompt() {
+        let mut app = App::new("R1", 4, "run-snap");
+        app.filtering = true;
+        app.filter = "SN".repeat(120);
+        let rows = render(&mut app, 60, 12);
+        let footer = rows[rows.len() - 1].as_str();
+        assert!(
+            footer.contains("Enter:apply"),
+            "the apply prompt must survive a long filter, got: {footer}"
+        );
+        assert!(
+            footer.contains('…'),
+            "the filter text must be truncated, got: {footer}"
+        );
+    }
+
+    #[test]
+    fn ellipsize_marks_the_cut_and_keeps_short_text() {
+        assert_eq!(ellipsize("abc", 5), "abc");
+        assert_eq!(ellipsize("abcdef", 4), "abc…");
+        assert_eq!(ellipsize("", 3), "");
+        assert_eq!(ellipsize("abc", 0), "…");
     }
 }
