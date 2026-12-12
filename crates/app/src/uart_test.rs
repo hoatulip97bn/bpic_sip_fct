@@ -133,6 +133,12 @@ pub struct CmdResult {
 
 /// CR/LF-safe rendering for one-line reports — the same discipline
 /// `uart_log` keeps: one line means one event.
+//
+// The Windows probe is the only production caller; the tests call it on every
+// platform. On a non-Windows, non-test build it is therefore unreferenced and
+// the dead_code lint fires — but it is platform-gated, not dead. Scoped to this
+// item only.
+#[allow(dead_code)]
 fn escape_ctrl(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -291,6 +297,11 @@ fn requested_cmds(req: &UartTestRequest) -> Vec<String> {
 /// command, as report lines. Returns (lines, sendable count, blocked
 /// count). Runs *before* the port is opened: a refused command is an
 /// operator error and must not cost a device handle.
+//
+// Platform-gated like `escape_ctrl`: the Windows probe is the only production
+// caller, the tests cover it everywhere, so a non-Windows non-test build sees
+// it unreferenced. Scoped to this item only.
+#[allow(dead_code)]
 fn gate(cmds: &[String], allow_write: bool) -> (Vec<String>, usize, usize) {
     let mut lines = Vec::new();
     let mut sendable = 0usize;
