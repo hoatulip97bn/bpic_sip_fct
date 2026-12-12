@@ -880,7 +880,82 @@ impl SimBackend<'_> {
     }
 }
 
+/// Apply a validation rule to the variables captured so far.
+///
+/// A free function rather than a backend method: a rule is a judgement about
+/// evidence, and the same evidence must mean the same thing on whichever
+/// transport captured it. The sim and the live backends both run their
+/// validate steps through here, so a rule cannot drift between transports.
+///
 /// Rules this build knows how to apply. An unknown rule refuses the run.
+pub fn validate_step(
+    step: &PlanStep,
+    vars: &Vars,
+    expected_sn: Option<&str>,
+    sink: &mut EventSink,
+) -> Result<StepOutcome> {
+    let rule = match &step.rule_ref {
+        Some(r) => r.clone(),
+        None => return Ok(StepOutcome::Refused("validate step without rule".into())),
+    };
+    let (verdict, detail) = match rule.as_str() {
+        "station_profile.expected_fixture" => {
+            // The rule applies to the variable its step names, so one rule
+            // serves every capture rather than a rule per variable name.
+            match (vars.get(&step.name), expected_sn) {
+                (_, None) => (true, "no expected fixture bound".to_string()),
+                (None, Some(_)) => (false, "no fixture serial captured".to_string()),
+                (Some(actual), Some(expected)) => {
+                    if actual == expected {
+                        (true, format!("matches {expected}"))
+                    } else {
+                        (false, format!("{actual} != {expected}"))
+                    }
+                }
+            }
+        }
+        "calibration.required" => {
+            // Evidence, not a boolean: the reply is judged here so a fixture
+            // that answers `cal:missing` fails with its own words on record.
+            match vars.get(&step.name) {
+                Some(reply) if calibration_date(reply).is_some() => (
+                    true,
+                    format!(
+                        "calibration factors dated {}",
+                        calibration_date(reply).unwrap_or_default()
+                    ),
+                ),
+                Some(reply) => (false, format!("no calibration factors in: {reply}")),
+                None => (false, "no calibration evidence captured".to_string()),
+            }
+        }
+        other => {
+            sink.emit(
+                0,
+                EventKind::ErrorRaised,
+                serde_json::json!({"error": format!("unknown rule {other}")}),
+            )?;
+            return Ok(StepOutcome::Refused(format!(
+                "rule '{other}' is not implemented by this build"
+            )));
+        }
+    };
+    sink.emit(
+        0,
+        EventKind::Verdict,
+        serde_json::json!({
+            "key": rule,
+            "verdict": if verdict { "pass" } else { "fail" },
+            "detail": detail,
+        }),
+    )?;
+    if verdict {
+        Ok(StepOutcome::Pass)
+    } else {
+        Ok(StepOutcome::Fail(detail))
+    }
+}
+
 impl<'a> StepBackend for SimBackend<'a> {
     fn capture(
         &mut self,
@@ -940,66 +1015,7 @@ impl<'a> StepBackend for SimBackend<'a> {
         vars: &Vars,
         sink: &mut EventSink,
     ) -> Result<StepOutcome> {
-        let rule = match &step.rule_ref {
-            Some(r) => r.clone(),
-            None => return Ok(StepOutcome::Refused("validate step without rule".into())),
-        };
-        let (verdict, detail) = match rule.as_str() {
-            "station_profile.expected_fixture" => {
-                // The rule applies to the variable its step names, so one rule
-                // serves every capture rather than a rule per variable name.
-                match (vars.get(&step.name), self.expected_sn) {
-                    (_, None) => (true, "no expected fixture bound".to_string()),
-                    (None, Some(_)) => (false, "no fixture serial captured".to_string()),
-                    (Some(actual), Some(expected)) => {
-                        if actual == expected {
-                            (true, format!("matches {expected}"))
-                        } else {
-                            (false, format!("{actual} != {expected}"))
-                        }
-                    }
-                }
-            }
-            "calibration.required" => {
-                // Evidence, not a boolean: the reply is judged here so a fixture
-                // that answers `cal:missing` fails with its own words on record.
-                match vars.get(&step.name) {
-                    Some(reply) if calibration_date(reply).is_some() => (
-                        true,
-                        format!(
-                            "calibration factors dated {}",
-                            calibration_date(reply).unwrap_or_default()
-                        ),
-                    ),
-                    Some(reply) => (false, format!("no calibration factors in: {reply}")),
-                    None => (false, "no calibration evidence captured".to_string()),
-                }
-            }
-            other => {
-                sink.emit(
-                    0,
-                    EventKind::ErrorRaised,
-                    serde_json::json!({"error": format!("unknown rule {other}")}),
-                )?;
-                return Ok(StepOutcome::Refused(format!(
-                    "rule '{other}' is not implemented by this build"
-                )));
-            }
-        };
-        sink.emit(
-            0,
-            EventKind::Verdict,
-            serde_json::json!({
-                "key": rule,
-                "verdict": if verdict { "pass" } else { "fail" },
-                "detail": detail,
-            }),
-        )?;
-        if verdict {
-            Ok(StepOutcome::Pass)
-        } else {
-            Ok(StepOutcome::Fail(detail))
-        }
+        validate_step(step, vars, self.expected_sn, sink)
     }
 
     fn measure(

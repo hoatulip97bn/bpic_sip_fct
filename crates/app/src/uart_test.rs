@@ -124,6 +124,12 @@ pub struct CmdResult {
     /// The completion marker that ended the frame (`fixture_done`,
     /// `calibration_done`, `_done`) — it varies per command; live evidence.
     pub completion: Option<String>,
+    /// The answer's body text: between the first CRLF and the completion
+    /// marker, command echo dropped by [`parse_body`]. Empty on a failed
+    /// exchange — a timeout has no body, only the bytes seen (`raw`). The
+    /// live step backend judges the device's answer from this; the probe's
+    /// report renders `fields`/`extra`.
+    pub body: String,
     pub fields: Vec<(String, String)>,
     pub extra: Vec<String>,
     pub error: Option<String>,
@@ -212,7 +218,8 @@ pub fn exchange(
 
 fn succeeded(cmd: &str, start: Instant, bytes: usize, responses: Vec<Response>) -> CmdResult {
     let first = &responses[0];
-    let mut parsed = parse_body(&first.body_str(), cmd);
+    let body = first.body_str();
+    let mut parsed = parse_body(&body, cmd);
     if responses.len() > 1 {
         // Untagged stream: extra frames after the answer are noted, never
         // silently swallowed.
@@ -227,6 +234,7 @@ fn succeeded(cmd: &str, start: Instant, bytes: usize, responses: Vec<Response>) 
         elapsed_ms: start.elapsed().as_millis(),
         bytes,
         completion: Some(String::from_utf8_lossy(&first.completion).into_owned()),
+        body,
         fields: parsed.fields,
         extra: parsed.extra,
         error: None,
@@ -247,6 +255,7 @@ fn failed(
         elapsed_ms: start.elapsed().as_millis(),
         bytes,
         completion: None,
+        body: String::new(),
         fields: Vec::new(),
         extra: Vec::new(),
         error,

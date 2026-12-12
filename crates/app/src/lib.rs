@@ -1,8 +1,15 @@
 //! Shared logic for the `bpic` CLI and integration tests (plan §4/§6).
-//! R1 offline surface; the one narrow exception is [`uart_test`] — the
-//! Windows engineering probe (read-only allow-list, no recipe, no journal).
+//! R1 offline surface; the narrow exceptions are [`uart_test`] — the Windows
+//! engineering probe (read-only allow-list, no recipe, no journal) — and
+//! [`live`], the hardware step backend that runs the same plan over a real
+//! UART. See each module's docs for what it is allowed to touch.
 
 pub mod durable;
+/// The live (hardware) step backend: the recipe's measure vocabulary over a
+/// real UART, journaled in the same shape as [`step`]'s sim backend. Not yet
+/// reachable from `bpic run` — the mode wiring is the next change; the
+/// module is tested offline against a scripted port.
+pub mod live;
 /// MCU device config + liveness probe (the console's MCU pane; the single
 /// definition of ONLINE for a WIB/TIB link).
 pub mod mcu;
