@@ -37,6 +37,42 @@ pub fn run_recipe(
     expected_sn: Option<&str>,
     gate: Option<&mut dyn StepGate>,
 ) -> Result<(Vec<bpic_domain::event::RunEvent>, State)> {
+    let mut backend = step::SimBackend {
+        session: SimCygSession::new(scenario),
+        expected_sn,
+    };
+    run_with_backend(recipe, gate, &mut backend)
+}
+
+/// Like [`run_recipe`], but the recipe runs against real hardware: the
+/// backend is bound to an opened fixture port instead of the scripted one.
+///
+/// The lifecycle is identical because the backend is the only thing that
+/// differs — the same station facts (negotiate → Identify → execute →
+/// disposition) and the same journal shape. That parity is what
+/// [`crate::live`] pins: a bench run and a CI run of the same recipe mean the
+/// same thing.
+pub fn run_recipe_online(
+    recipe: &IrRecipe,
+    expected_sn: Option<&str>,
+    gate: Option<&mut dyn StepGate>,
+    port: &mut dyn bpic_hal::UartPort,
+) -> Result<(Vec<bpic_domain::event::RunEvent>, State)> {
+    let mut backend = crate::live::LiveBackend::new(port, expected_sn);
+    run_with_backend(recipe, gate, &mut backend)
+}
+
+/// The run lifecycle every transport shares: G1 negotiation before any
+/// production event, the station in Identify before any step runs, the
+/// recipe executed against the given backend, and the outcome applied to the
+/// state machine. The backend is the only difference between SIM and
+/// hardware, so the lifecycle is written once. The backend carries the
+/// expected serial, so this function does not.
+fn run_with_backend(
+    recipe: &IrRecipe,
+    gate: Option<&mut dyn StepGate>,
+    backend: &mut dyn step::StepBackend,
+) -> Result<(Vec<bpic_domain::event::RunEvent>, State)> {
     // G1: negotiate the SDK range BEFORE any production event is accepted.
     let negotiated = negotiate_sdk()?;
     let mut sm = StationStateMachine::new();
@@ -54,11 +90,7 @@ pub fn run_recipe(
     )?;
 
     let plan = StepPlan::new(recipe);
-    let mut backend = step::SimBackend {
-        session: SimCygSession::new(scenario),
-        expected_sn,
-    };
-    let result = step::execute(&plan, &mut backend, &mut sink, gate)?;
+    let result = step::execute(&plan, backend, &mut sink, gate)?;
 
     apply_outcome(&mut sm, &mut sink, &result)?;
     Ok((sink.events().to_vec(), sm.state()))

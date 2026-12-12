@@ -98,9 +98,10 @@ impl ToolProvider for Provider {
          simulation and writes a journal plus a manifest. `result_summary` and \
          `uart_log` report what a journal amounted to and read it as an \
          operator would. There is no transmit, hold, abort, or calibration tool: \
-         no live I/O path is compiled into this build, so nothing here can move \
-         hardware. Step-through debugging is also absent: it needs a human at a \
-         terminal, which a server does not have. Preferring `storage_preflight` before \
+         this server exposes simulation and evidence reading only, so nothing \
+         here can move hardware. Step-through debugging is also absent: it needs \
+         a human at a terminal, which a server does not have. Preferring \
+         `storage_preflight` before \
          `run_sim` tells you whether a run could be recorded before attempting \
          one. Every tool returns the same text the `bpic` CLI prints, so what \
          you read here is what an operator would see."
@@ -333,6 +334,11 @@ impl ToolProvider for Provider {
                 tools::run(durable::RunRequest {
                     run_id: &run_id,
                     mode: "sim",
+                    // The MCP surface is the sim tool: a live run is an
+                    // explicit operator action on the station terminal
+                    // (`bpic run --mode online`), never something an agent
+                    // prompt can reach.
+                    devices: None,
                     adapter: &adapter,
                     recipe: &recipe,
                     handler: handler.as_deref(),

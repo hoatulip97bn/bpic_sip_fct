@@ -80,6 +80,10 @@ pub struct RunReport {
     pub trace_used: u64,
     pub trace_quota: u64,
     pub state: bpic_runtime::State,
+    /// The fixture link a live run used (`label (port @ baud)`); `None` for
+    /// SIM runs. Evidence should say which fixture answered, not just that
+    /// one did.
+    pub fixture_link: Option<String>,
 }
 
 /// Pin a bundle by digest, so a later audit can tell what actually ran (G1).
@@ -129,6 +133,10 @@ pub struct RunRequest<'a> {
     pub run_id: &'a str,
     pub mode: &'a str,
     pub adapter: &'a str,
+    /// The station device config (`mcu_devices.toml`) for `mode: "online"`.
+    /// A live run must not guess which port is the fixture: `None` — or a
+    /// config that declares no device — refuses the run with a reason.
+    pub devices: Option<&'a Path>,
     pub recipe: &'a Path,
     pub handler: Option<&'a Path>,
     pub ui: Option<&'a Path>,
@@ -154,6 +162,7 @@ pub fn write_run(req: RunRequest<'_>) -> Result<RunReport> {
         run_id,
         mode,
         adapter,
+        devices,
         recipe,
         handler,
         ui,
@@ -164,6 +173,50 @@ pub fn write_run(req: RunRequest<'_>) -> Result<RunReport> {
         uart_log,
         step_mode,
     } = req;
+
+    // Mode dispatch. `online` runs the same recipe against the fixture
+    // hardware; everything else is SIM. An unknown mode refuses here — a mode
+    // this function does not know how to run never falls back to SIM
+    // silently — and so does step-through with a live mode: a paused run
+    // needs an operator at a terminal, and a live run has no I/O to pause.
+    // All refusals land before anything is created: a refused run writes no
+    // journal.
+    if mode != "sim" && mode != "online" {
+        return Err(format!(
+            "unknown run mode '{mode}': this build runs 'sim', and 'online' on Windows"
+        )
+        .into());
+    }
+    let online = mode == "online";
+    if online && matches!(step_mode, StepMode::StepByStep { .. }) {
+        return Err("step-through is sim only: a live run has no I/O to pause".into());
+    }
+
+    // A live run opens its fixture port before anything is created, so a
+    // platform, config or transport refusal lands like the other start
+    // refusals: nothing is written, and nothing claims a run that never
+    // started. The port is held for the whole run: one owner, opened once.
+    let mut live_port: Option<Box<dyn bpic_hal::UartPort>> = None;
+    let mut fixture_link: Option<String> = None;
+    if online {
+        let devices = match devices {
+            Some(d) => d,
+            None => {
+                return Err(
+                    "mode 'online' needs the station device config (mcu_devices.toml); none was given"
+                        .into(),
+                )
+            }
+        };
+        let (port, entry) = crate::live::open_fixture_port(devices)?;
+        fixture_link = Some(format!(
+            "{} ({} @ {})",
+            entry.display_label(),
+            entry.port,
+            entry.baud
+        ));
+        live_port = Some(port);
+    }
 
     // The recipe is compiled once, here, and the digest is taken from the file as
     // shipped. Reading it twice — once to lint, once to run — is how a run could
@@ -248,7 +301,15 @@ pub fn write_run(req: RunRequest<'_>) -> Result<RunReport> {
     // stopped at a debug gate, or dies half way through leaves a journal that
     // says so, rather than no evidence at all.
     let run = match step_mode {
-        StepMode::Run => session::run_recipe(&flow, scenario, expected_sn, None),
+        StepMode::Run => match live_port.as_mut() {
+            // The port's presence *is* the mode: a live run runs the same
+            // plan against hardware, a SIM run against the scripted fixture.
+            // `&mut **port` reborrows the trait object out of the box —
+            // `&mut Box<dyn UartPort>` does not coerce to `&mut dyn UartPort`
+            // on its own.
+            Some(port) => session::run_recipe_online(&flow, expected_sn, None, &mut **port),
+            None => session::run_recipe(&flow, scenario, expected_sn, None),
+        },
         StepMode::StepByStep { input, out } => {
             let mut gate = step::StepThroughGate::new(input, out);
             session::run_recipe(&flow, scenario, expected_sn, Some(&mut gate))
@@ -303,6 +364,7 @@ pub fn write_run(req: RunRequest<'_>) -> Result<RunReport> {
         trace_used,
         trace_quota,
         state,
+        fixture_link,
     })
 }
 

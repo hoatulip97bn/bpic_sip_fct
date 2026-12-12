@@ -47,12 +47,15 @@
 //! each traced to vendor evidence. The vocabulary gate is the recipe lint
 //! (`R1_FUNCTIONS`), not the probe's allow-list.
 
+use std::path::Path;
 use std::time::Duration;
 
 use bpic_cyg::FrameReader;
 use bpic_domain::event::EventKind;
 use bpic_domain::Result;
 use bpic_hal::UartPort;
+
+use crate::mcu::config::McuEntry;
 
 use crate::step::{
     validate_step, EventSink, MeasureCall, PlanStep, StepBackend, StepOutcome, Vars,
@@ -67,6 +70,49 @@ const WIRE_SELFCHECK: &str = "tt_selfcheck_pwr-vol_1";
 /// table (`_MCU.ReadInfo` → `parseData`), verified read-only on the
 /// 2026-12-11 bench session.
 const WIRE_INFO: &str = "tt_info";
+
+/// The fixture link a live run will use, opened from the station's device
+/// config.
+///
+/// The device config (`mcu_devices.toml`, resolved through the console's data
+/// directory) is the one statement of how the station is wired; the run path
+/// reads it instead of inventing a port. The first `[[mcu]]` entry is the
+/// fixture link — the station's own convention: the sample config declares the
+/// WIB first, and the vendor's FCT runs against one fixture. The entry travels
+/// back so the run report can name the link it used.
+///
+/// Refuses, with a reason, when the platform has no live transport, the
+/// config is missing or unreadable, or it declares no device: a run that
+/// cannot reach a fixture must say so, and never guess a port.
+pub fn open_fixture_port(devices: &Path) -> Result<(Box<dyn UartPort>, McuEntry)> {
+    open_fixture_port_cfg(devices)
+}
+
+#[cfg(windows)]
+fn open_fixture_port_cfg(devices: &Path) -> Result<(Box<dyn UartPort>, McuEntry)> {
+    use bpic_hal::windows::{UartConfig, WinUartPort};
+    let cfg = crate::mcu::config::load(devices)?;
+    let entry = cfg.mcu.first().cloned().ok_or_else(|| {
+        format!(
+            "no [[mcu]] device declared in {}; configure the fixture link before a live run",
+            devices.display()
+        )
+        .into()
+    })?;
+    let port = WinUartPort::open(&UartConfig {
+        port_name: entry.port.clone(),
+        baud: entry.baud,
+        // hal's defaults: both lines asserted, as the verified fixture
+        // session had them.
+        ..Default::default()
+    })?;
+    Ok((Box::new(port), entry))
+}
+
+#[cfg(not(windows))]
+fn open_fixture_port_cfg(_devices: &Path) -> Result<(Box<dyn UartPort>, McuEntry)> {
+    Err("mode 'online' needs the live UART transport (bpic_hal::windows::WinUartPort), which exists only on Windows".into())
+}
 
 /// A step backend bound to an opened fixture MCU port.
 ///

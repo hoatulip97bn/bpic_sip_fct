@@ -219,6 +219,7 @@ fn durable_run_writes_manifest_preflight_and_trace_accounting() {
         run_id: "R-DUR",
         mode: "sim",
         adapter: "cyg",
+        devices: None,
         recipe: &Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/recipes/fixture_identity.yaml"),
         handler: None,
@@ -277,6 +278,7 @@ fn run_started_is_journaled_before_any_effect_it_causes() {
         run_id: "R-START",
         mode: "sim",
         adapter: "cyg",
+        devices: None,
         recipe: &Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/recipes/fixture_identity.yaml"),
         handler: None,

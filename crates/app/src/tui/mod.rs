@@ -144,13 +144,13 @@ pub fn run(args: TuiArgs) -> Result<()> {
     // place to drop its test plans (a failure here is not a console failure).
     app.data_dir = args.data_dir.clone();
     let _ = std::fs::create_dir_all(crate::paths::recipes_dir(&args.data_dir));
-    // Restore the persisted session context (mode + pane). Mode restoration
-    // is safe today because R1 serves SIM only and a refused mode can never
-    // become current; when more modes are served, this restore must re-check
-    // availability — and gate a non-default mode behind an engineer session.
-    if let Some(m) = crate::StationMode::from_tag(&state.mode) {
-        app.mode = m;
-    }
+    // Restore the persisted session context (mode + pane). The persisted mode
+    // is re-checked against availability: a mode the console cannot serve
+    // never becomes current — a badge would claim a capability the run path
+    // does not have. When a mode is served but gated (live runs behind an
+    // engineer session), the restore falls back to SIM with a note rather
+    // than restoring a mode nobody signed in for.
+    let restored_mode = restore_mode(&mut app, &state);
     if let Some(v) = View::ALL.get(state.pane as usize).copied() {
         app.view = v;
     }
@@ -159,9 +159,10 @@ pub fn run(args: TuiArgs) -> Result<()> {
     app.recipe = Some(recipe.clone());
     app.recipe_path = Some(recipe_desc.clone());
     app.lint_warnings = lint_warnings;
-    app.status = match state_error {
-        Some(e) => format!("session state unreadable ({e}) — defaults restored"),
-        None => format!("recipe: {recipe_desc} — press r to run (sim)"),
+    app.status = match (state_error, restored_mode) {
+        (Some(e), _) => format!("session state unreadable ({e}) — defaults restored"),
+        (None, Some(note)) => format!("{note} | recipe: {recipe_desc} — press r to run (sim)"),
+        (None, None) => format!("recipe: {recipe_desc} — press r to run (sim)"),
     };
     start_mcu_monitor(&mut app);
 
@@ -1184,7 +1185,7 @@ fn try_sign_in(app: &mut App) {
     }
 }
 
-/// Apply the highlighted mode. R1 serves SIM only: every other mode is
+/// Apply the highlighted mode. The console serves SIM: every other mode is
 /// refused with its reason — a refusal is a message, never a state change —
 /// and a switch is never silent: the status line says what happened.
 fn select_mode(app: &mut App) {
@@ -1208,6 +1209,23 @@ fn select_mode(app: &mut App) {
         ModeAvailability::Refused(reason) => {
             app.status = format!("{} mode refused: {reason}", target.badge());
         }
+    }
+}
+
+/// Restore the persisted mode, re-checked against availability: a mode the
+/// console cannot serve never becomes current, and the status line says what
+/// the restore refused. Returns the note when a persisted mode was refused.
+fn restore_mode(app: &mut App, state: &crate::persist::ConsoleState) -> Option<String> {
+    let m = crate::StationMode::from_tag(&state.mode)?;
+    match m.availability() {
+        ModeAvailability::Served => {
+            app.mode = m;
+            None
+        }
+        ModeAvailability::Refused(reason) => Some(format!(
+            "{} mode refused: {reason} — SIM restored",
+            m.badge()
+        )),
     }
 }
 
@@ -1387,7 +1405,7 @@ mod tests {
         assert_eq!(app.mode, StationMode::Sim);
         assert!(app.status.contains("refused"), "{}", app.status);
         assert!(
-            app.status.contains("hardware backend"),
+            app.status.contains("run --mode online"),
             "the refusal must carry its reason: {}",
             app.status
         );
@@ -1486,5 +1504,25 @@ mod tests {
         assert!(app.session.is_none());
         assert!(app.login_error.unwrap().contains("parse"));
         std::fs::remove_dir_all(&dd).ok();
+    }
+
+    #[test]
+    fn a_persisted_mode_the_console_cannot_serve_never_becomes_current() {
+        // A stale or hand-edited session.toml must not badge the console
+        // ONLINE: the restore re-checks availability and says what it did.
+        let mut app = App::new("cyg", 1, "R-RESTORE");
+        let online = crate::persist::ConsoleState {
+            mode: String::from("online"),
+            ..Default::default()
+        };
+        let note = restore_mode(&mut app, &online);
+        assert_eq!(app.mode, StationMode::Sim);
+        assert!(note.unwrap().contains("SIM restored"));
+        // A served mode restores silently.
+        let sim = crate::persist::ConsoleState {
+            mode: String::from("sim"),
+            ..Default::default()
+        };
+        assert!(restore_mode(&mut app, &sim).is_none());
     }
 }

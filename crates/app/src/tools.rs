@@ -66,9 +66,16 @@ pub const EVENT_SCHEMA: &str = include_str!("../../../schemas/event.schema.json"
 
 /// Read-only station/profile sanity checks (plan §4). Never energises.
 pub fn doctor(profile: &str) -> Report {
+    // The mode line answers "what can this build run": SIM always; ONLINE
+    // where the live UART transport exists and a fixture link is configured.
+    let online = if cfg!(windows) {
+        "online: `bpic run --mode online` runs the recipe against the fixture link in mcu_devices.toml"
+    } else {
+        "online: refused here — the live UART transport exists only on Windows"
+    };
     Report::new(
         vec![
-            "mode            : offline (R1 slice; live I/O is limited to the `uart-test` engineering probe)".to_string(),
+            format!("mode            : sim (default); {online}"),
             format!("adapter profile : {profile}"),
             format!("known caps      : {:?}", crate::R1_CAPABILITIES),
             format!("known functions : {:?}", crate::R1_FUNCTIONS),
@@ -87,7 +94,17 @@ pub fn capabilities() -> String {
         "server": "bpic",
         "engine_version": env!("CARGO_PKG_VERSION"),
         "mode": "sim",
-        "live_modes": [],
+        // The live modes this build can run: `online` exists where the live
+        // UART transport does (Windows). A mode absent from this list is
+        // refused with a reason, never silently served.
+        "live_modes": if cfg!(windows) {
+            serde_json::json!(["online"])
+        } else {
+            serde_json::json!([])
+        },
+        // `transmit` answers "will a tool move hardware by default": no. A
+        // live run is an explicit operator action (`bpic run --mode online`,
+        // published in `live_modes`), and no MCP tool exposes it.
         "transmit": false,
         "adapters": ["cyg", "tt"],
         "capabilities": crate::R1_CAPABILITIES,
@@ -130,38 +147,50 @@ pub fn lint(recipe: &Path) -> bpic_domain::Result<Report> {
 /// creating anything when durable storage cannot be proven (G2/X1), and refuses
 /// a recipe it cannot compile or lint before that.
 pub fn run(req: durable::RunRequest<'_>) -> bpic_domain::Result<Report> {
-    if req.mode != "sim" {
-        return Err("only mode 'sim' exists in R1; no live modes are wired".into());
+    // Mode gate: this build runs SIM, and — on Windows, with a configured
+    // fixture link — ONLINE against the hardware. An unknown mode refuses
+    // here, before a single file is created; `durable::write_run` repeats
+    // every check for its direct callers, so each entry sees the same
+    // refusal with the same reason.
+    if req.mode != "sim" && req.mode != "online" {
+        return Err(format!(
+            "unknown mode '{}': this build runs 'sim', and 'online' on Windows",
+            req.mode
+        )
+        .into());
     }
     let uart_log = req.uart_log.map(|p| p.to_path_buf());
     let run_id = req.run_id.to_string();
     let report = durable::write_run(req)?;
-    let mut lines = vec![
-        format!(
-            "run {} complete: journal at {}",
-            run_id,
-            report.journal.display()
-        ),
-        format!(
-            "manifest: {} (sdk {}, topology {})",
-            report.manifest.display(),
-            report.sdk_version,
-            report.topology
-        ),
-        format!(
-            "journal durable: {} (fsync {})",
-            report.durable,
-            if report.durable {
-                "on"
-            } else {
-                "OFF - replay/debug only"
-            }
-        ),
-        format!(
-            "trace spool: {}/{} bytes accounted",
-            report.trace_used, report.trace_quota
-        ),
-    ];
+    let mut lines = vec![format!(
+        "run {} complete: journal at {}",
+        run_id,
+        report.journal.display()
+    )];
+    // A live run names the link it used: the evidence should say which
+    // fixture answered, not just that one did.
+    if let Some(link) = &report.fixture_link {
+        lines.push(format!("fixture link    : {link} (mode online)"));
+    }
+    lines.push(format!(
+        "manifest: {} (sdk {}, topology {})",
+        report.manifest.display(),
+        report.sdk_version,
+        report.topology
+    ));
+    lines.push(format!(
+        "journal durable: {} (fsync {})",
+        report.durable,
+        if report.durable {
+            "on"
+        } else {
+            "OFF - replay/debug only"
+        }
+    ));
+    lines.push(format!(
+        "trace spool: {}/{} bytes accounted",
+        report.trace_used, report.trace_quota
+    ));
     // The result block is appended, not woven in: what the run amounted to is a
     // separate fact from where the evidence was written.
     lines.extend(report.summary.render());
@@ -423,11 +452,17 @@ mod tests {
     fn doctor_and_capabilities_agree_on_what_the_build_can_do() {
         let d = doctor("cyg");
         assert_eq!(d.exit_code(), 0);
-        assert!(d.text().contains("offline"));
+        assert!(d.text().contains("sim"));
         let caps: serde_json::Value = serde_json::from_str(&capabilities()).unwrap();
-        // `transmit: false` is the claim that matters: no tool energises a port.
+        // `transmit: false` is the claim that matters: no tool energises a
+        // port by default. A live run is explicit — and published in
+        // `live_modes`, where the platform decides.
         assert_eq!(caps["transmit"], false);
-        assert!(caps["live_modes"].as_array().unwrap().is_empty());
+        let live = caps["live_modes"].as_array().unwrap();
+        assert_eq!(live.len(), usize::from(cfg!(windows)));
+        if cfg!(windows) {
+            assert_eq!(live[0], "online");
+        }
         assert_eq!(
             caps["capabilities"].as_array().unwrap().len(),
             crate::R1_CAPABILITIES.len()
@@ -466,5 +501,99 @@ mod tests {
         assert_eq!(Report::new(vec![], Outcome::Diagnostics).exit_code(), 1);
         assert_eq!(Report::new(vec![], Outcome::Divergence(4)).exit_code(), 2);
         assert_eq!(Report::new(vec![], Outcome::Refused).exit_code(), 3);
+    }
+
+    /// A run request for the mode-gate tests: everything the gate inspects,
+    /// pointed at a scratch directory. The recipe is never read when the mode
+    /// refuses — that is the point of the gate landing before any I/O.
+    fn mode_gate_req<'a>(
+        recipe: &'a std::path::Path,
+        journal: &'a std::path::Path,
+        mode: &'a str,
+        devices: Option<&'a std::path::Path>,
+        step_mode: durable::StepMode<'a>,
+    ) -> durable::RunRequest<'a> {
+        durable::RunRequest {
+            run_id: "R-GATE",
+            mode,
+            adapter: "cyg",
+            devices,
+            recipe,
+            handler: None,
+            ui: None,
+            scenario: bpic_sim::Scenario::Ok,
+            expected_sn: None,
+            journal,
+            buffered: true,
+            uart_log: None,
+            step_mode,
+        }
+    }
+
+    #[test]
+    fn an_unknown_mode_is_refused_before_anything_is_created() {
+        let dir =
+            std::env::temp_dir().join(format!("bpic-tools-mode-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recipe = dir.join("no-such-recipe.yaml");
+        let journal = dir.join("never.jsonl");
+        let req = mode_gate_req(&recipe, &journal, "live", None, durable::StepMode::Run);
+        let err = run(req).unwrap_err();
+        assert!(err.to_string().contains("unknown mode"), "{err}");
+        assert!(!journal.exists(), "a refused run must not create a journal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_mode_request_is_refused_with_its_reason_before_anything_is_created() {
+        // Off Windows the live-transport refusal fires; on Windows the run
+        // gets as far as the device config and refuses there. Either way the
+        // refusal names the reason and creates nothing — a refused run leaves
+        // no journal claiming it started.
+        let dir =
+            std::env::temp_dir().join(format!("bpic-tools-mode-online-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recipe = dir.join("no-such-recipe.yaml");
+        let journal = dir.join("never.jsonl");
+        let devices = dir.join("mcu_devices.toml");
+        let req =
+            mode_gate_req(&recipe, &journal, "online", Some(&devices), durable::StepMode::Run);
+        let err = run(req).unwrap_err();
+        let msg = err.to_string();
+        if cfg!(windows) {
+            assert!(msg.contains("mcu_devices.toml"), "{msg}");
+        } else {
+            assert!(msg.contains("only on Windows"), "{msg}");
+        }
+        assert!(!journal.exists(), "a refused run must not create a journal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_through_with_a_live_mode_is_refused() {
+        // A paused run needs a terminal at the station; a live run has no
+        // I/O to pause. Refused on every platform, before anything is created.
+        let dir =
+            std::env::temp_dir().join(format!("bpic-tools-mode-step-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recipe = dir.join("no-such-recipe.yaml");
+        let journal = dir.join("never.jsonl");
+        let req = mode_gate_req(
+            &recipe,
+            &journal,
+            "online",
+            None,
+            durable::StepMode::StepByStep {
+                input: Box::new(std::io::Cursor::new(b"")),
+                out: Box::new(std::io::sink()),
+            },
+        );
+        let err = run(req).unwrap_err();
+        assert!(err.to_string().contains("sim only"), "{err}");
+        assert!(!journal.exists(), "a refused run must not create a journal");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

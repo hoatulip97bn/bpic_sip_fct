@@ -57,12 +57,16 @@ pub const R1_FUNCTIONS: &[&str] = &["MCU.selfcheck", "MCU.GetInfo", "fixture.del
 /// badge) and the `M` picker lists every mode with what it would need — so
 /// "how do I switch modes?" is answered by the UI itself, not by a manual.
 ///
-/// R1 serves SIM only. The other modes are *refused with a reason* when
-/// selected, never silently served: a mode the build cannot back must not
-/// pretend to be selectable. When a future build wires hardware (or the
-/// calibration flow), that mode's [`StationMode::availability`] changes here
-/// — and leaving SIM then becomes an engineer action (sign-in required),
-/// because it is no longer a harmless switch.
+/// The console serves SIM. ONLINE is wired for headless runs — `bpic run
+/// --mode online` (Windows; the fixture link comes from `mcu_devices.toml`)
+/// — but the console's own runs stay SIM until live runs are wired into the
+/// console worker: the MCU poll sweep owns each port during a sweep, and
+/// sharing one port between sweep and run needs a design, not a flag. The
+/// picker refuses ONLINE with that reason — a refusal is a message, never a
+/// silent downgrade. When console live runs land, that mode's
+/// [`StationMode::availability`] changes here, and leaving SIM then becomes
+/// an engineer action (sign-in required), because it is no longer a harmless
+/// switch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum StationMode {
     #[default]
@@ -104,7 +108,9 @@ impl StationMode {
     /// The short reason shown beside a refused mode in the picker.
     fn refusal_short(&self) -> &'static str {
         match self {
-            StationMode::Online => "needs the live hardware backend (deferred D1)",
+            StationMode::Online => {
+                "console runs stay SIM; `bpic run --mode online` serves live runs"
+            }
             StationMode::Offline => "no hardware link; runs stay sim-only (plan §4)",
             StationMode::Calibration => "calibration flow not scripted in this build",
             StationMode::Sim => "",

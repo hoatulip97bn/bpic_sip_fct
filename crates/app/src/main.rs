@@ -59,8 +59,12 @@ enum Cmd {
         #[arg(long, default_value = "cyg")]
         profile: String,
     },
-    /// Run a recipe in simulation. Deterministic journal, no device handles.
+    /// Run a recipe. SIM (default): deterministic journal, no device handles.
+    /// ONLINE (Windows): the same recipe against the fixture link declared in
+    /// the data dir's `mcu_devices.toml`.
     Run {
+        /// Run mode: `sim` (default) or `online` (Windows only; needs a
+        /// configured fixture link).
         #[arg(long, default_value = "sim")]
         mode: String,
         #[arg(long, default_value = "cyg")]
@@ -337,10 +341,15 @@ fn real_main() -> bpic_domain::Result<()> {
             } else {
                 bpic::durable::StepMode::Run
             };
+            // The device config for `--mode online`: the station's one
+            // statement of how it is wired (the console reads the same file).
+            // SIM runs ignore it.
+            let devices = dd.join("mcu_devices.toml");
             finish(tools::run(bpic::durable::RunRequest {
                 run_id: &run_id,
                 mode: &mode,
                 adapter: &profile,
+                devices: Some(devices.as_path()),
                 recipe: &recipe,
                 handler: handler.as_deref(),
                 ui: ui.as_deref(),
