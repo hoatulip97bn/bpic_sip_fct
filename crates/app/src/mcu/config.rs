@@ -1,15 +1,22 @@
-//! Device configuration for the station's MCU links: how many MCUs
-//! (WIB/TIB) the station has, and how each one is reached.
+//! Device configuration for the station's MCU links: how many serial links
+//! the PC owns, and how each one is reached.
 //!
 //! The file is TOML (already a workspace dependency) and lives next to the
 //! exe by default (`mcu_devices.toml`). One `[[mcu]]` entry == one serial
-//! link == one MCU; the entry count *is* the configured MCU count. Saving an
-//! edit hot-reloads the console (no restart).
+//! link the PC owns; the entry count *is* the configured link count. Saving
+//! an edit hot-reloads the console (no restart).
 //!
-//! Online semantics come from the fixture contract, not guesswork: each TIB
-//! has its own serial link (Trantest `GeneralConfig.json` declares one port
-//! per site); a link counts as ONLINE when the port opens and the probe
-//! command's reply contains the `_done` marker (CYG `SendDetectString`).
+//! Station wiring: software → PC → COM3 → **one WIB → many TIBs**. The WIB
+//! on COM3 is therefore the PC's one serial link; the TIBs sit *behind* the
+//! WIB and are not PC serial ports, so they get no `[[mcu]]` entries. (The
+//! vendor CYG machine was wired differently — one USB serial per slot,
+//! `usbserial-MLB<hub><slot>` in `start_up.lua` — so the vendor bundle
+//! carries no WIB fan-out protocol to copy; reaching an individual TIB
+//! through the WIB stays unscripted until verified frames exist.)
+//!
+//! Online semantics come from the fixture contract, not guesswork: a link
+//! counts as ONLINE when the port opens and the probe command's reply
+//! contains the `_done` marker (CYG `SendDetectString`).
 
 use std::fs;
 use std::path::Path;
@@ -38,7 +45,8 @@ impl Default for DeviceSec {
     }
 }
 
-/// One `[[mcu]]` entry: one serial link to one MCU/TIB.
+/// One `[[mcu]]` entry: one serial link the PC owns — on this station the
+/// WIB on COM3 (the TIBs behind it are not PC ports and get no entries).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McuEntry {
     /// Display name, e.g. `WIB`, `MLB10` (falls back to the port if empty).
@@ -90,10 +98,19 @@ impl DeviceConfig {
 }
 
 /// Sample written next to the exe on first run. Mirrors the verified WIB
-/// setup (COM3 @ 230400) plus a commented TIB template.
+/// setup (COM3 @ 230400) and states the station wiring, so the sample can
+/// never be misread as "one port per TIB".
 pub const SAMPLE_CONFIG: &str = r#"# bpic station console — MCU device configuration.
 #
-# Number of [[mcu]] entries = number of MCUs the console watches.
+# Station wiring: software -> PC -> COM3 -> one WIB -> many TIBs.
+# The WIB on COM3 is the PC's ONE serial link. The TIBs sit behind the WIB
+# and are NOT PC serial ports, so they get no [[mcu]] entries here — do not
+# add per-TIB ports on guesswork. (The vendor CYG machine wired one USB
+# serial per slot instead; its bundle carries no WIB fan-out protocol, so
+# TIB addressing through the WIB stays unscripted until verified frames
+# exist.)
+#
+# Number of [[mcu]] entries = number of serial links the console watches.
 # Each entry is ONE serial link: the port is opened, `<probe_cmd>\n` is sent,
 # and the MCU counts as ONLINE when the reply contains '_done' (the CYG
 # contract marker). Save this file and the console reloads it automatically.
@@ -108,15 +125,7 @@ probe_timeout_ms = 500    # per-MCU wait for '_done'
 label = "WIB"
 port  = "COM3"
 baud  = 230400
-
-# Each TIB/site has its own serial link (Trantest layout: 4 groups x 4 sites
-# at 230400). Add one [[mcu]] block per TIB, e.g.:
-#
-# [[mcu]]
-# label = "MLB10"
-# port  = "COM4"
-# baud  = 230400
-# probe_cmd = "tt_info"   # optional, default tt_info
+# probe_cmd = "tt_info"   # optional; the default probe command
 "#;
 
 /// Parse the config file. Errors are strings meant for the console status.
@@ -171,14 +180,18 @@ mod tests {
     }
 
     #[test]
-    fn entry_count_is_the_mcu_count_and_defaults_fill_in() {
+    fn entry_count_is_the_link_count_and_defaults_fill_in() {
+        // Neutral labels on purpose: on this station the only PC-owned link
+        // is the WIB on COM3 (the TIBs behind it are not PC ports), so the
+        // multi-entry mechanic is tested with names that cannot be misread
+        // as "one port per TIB".
         let text = r#"
 [[mcu]]
-label = "MLB10"
+label = "LINK-A"
 port = "COM4"
 
 [[mcu]]
-label = "MLB20"
+label = "LINK-B"
 port = "COM5"
 baud = 115200
 "#;

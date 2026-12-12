@@ -5,8 +5,9 @@ Implements the first engineering increment of `BPIC_Rust_Station_Amkor_Rev5.md` 
 code-level resolutions of review gaps G1–G10 (Rev 5 change log).
 No live I/O exists in this slice beyond `uart-test` — a narrow, allow-listed
 Windows engineering probe (read-only commands only; hard deny-list enforced
-in code) — and the console's **MCU Links** pane, which watches which WIB/TIB
-MCUs are online over their per-site serial links. `run` defaults to
+in code) — and the console's **MCU Links** pane, which watches the station's
+serial link — on this station the WIB on COM3; the many TIBs sit behind the
+WIB and are not PC ports. `run` defaults to
 `--mode sim`; `--mode online` (Windows) runs the same recipe against the
 fixture link declared in `mcu_devices.toml` — the console itself stays SIM
 until live runs are wired into its worker (the MCU poll sweep owns each port
@@ -100,8 +101,10 @@ salted SHA-256 hashes (file chmod 600 on unix), and a sign-in deliberately
 never survives a restart — a privileged session that outlived a reboot would
 be an unattended engineer seat.
 
-**MCU Links pane**: one row per WIB/TIB serial link — `ONLINE` / `OFFLINE` /
-`LINK ERROR`, last-online age, and the evidence line — probed with the same
+**MCU Links pane**: one row per serial link the PC owns — on this station
+that is the WIB on COM3 (the many TIBs sit behind the WIB and are not PC
+ports) — `ONLINE` / `OFFLINE` / `LINK ERROR`, last-online age, and the
+evidence line — probed with the same
 `_done` contract the firmware and the Trantest/CYG drivers use (the probe
 lives in `app::mcu`; the former standalone `bpic-gui` window was removed, so
 there is exactly one definition of what ONLINE means). The device list comes
@@ -156,8 +159,10 @@ the MCU was last online.
 
 The device list lives in **`mcu_devices.toml`** next to the exe (a sample is
 auto-created on first run; pass a different path as the first argument). One
-`[[mcu]]` entry = one serial link = one MCU, so *the entry count is the
-configured MCU count*:
+`[[mcu]]` entry = one serial link the PC owns. The station wiring is
+software → PC → COM3 → **one WIB → many TIBs**: the WIB is the PC's one
+link, and the TIBs behind it are not PC serial ports, so they get no
+entries:
 
 ```toml
 [device]
@@ -177,10 +182,12 @@ sends `<probe_cmd>\n` (CYG contract: `tt_*` commands are LF-terminated) and
 watches for the `_done` marker — the same detect string the firmware and the
 Trantest/CYG drivers use. Presence is **not** read from `tt_brddetect`: per
 firmware analysis `board_detect=0/1` answers "DUT seated?", not board
-inventory; each TIB/site has its own serial link (Trantest `GeneralConfig`
-layout), and the link that answers is the one that is online. The probe is
-read-only by construction — it only ever sends the configured probe command
-and holds no write path.
+inventory. On this station the only PC-owned link is the WIB on COM3, and
+the link that answers is the one that is online; the TIBs behind the WIB
+cannot be probed from the PC until the WIB's fan-out protocol is verified
+(the vendor bundle carries none — it wired one USB serial per slot), so no
+per-TIB rows are invented. The probe is read-only by construction — it only
+ever sends the configured probe command and holds no write path.
 
 ### Durable run path (`app::durable`)
 

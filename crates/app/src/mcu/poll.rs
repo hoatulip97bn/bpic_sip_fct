@@ -246,7 +246,7 @@ label = "WIB"
 port = "COM3"
 
 [[mcu]]
-label = "MLB10"
+label = "LINK-B"
 port = "COM4"
 "#,
         )
