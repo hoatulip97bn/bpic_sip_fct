@@ -20,6 +20,7 @@ use ratatui::{
     Frame,
 };
 
+use super::settings;
 use super::state::{self, App, Phase, View};
 use super::theme::{icon, Theme};
 use crate::{ModeAvailability, StationMode};
@@ -66,6 +67,8 @@ pub fn frame(app: &mut App, f: &mut Frame) {
         draw_health_overlay(app, f, size);
     } else if app.trace_open {
         draw_trace_overlay(app, f, size);
+    } else if app.settings.is_some() {
+        draw_settings_overlay(app, f, size);
     } else if app.detail_open && app.view == View::Dashboard {
         draw_detail_overlay(app, f, size);
     }
@@ -503,6 +506,19 @@ fn health_lines(app: &App) -> Vec<Line<'static>> {
             " mcu      : {online}/{} devices online — pane 6 (m) for detail",
             app.mcu_rows.len()
         )),
+        // The declared TIB count, as declared: the console states what the
+        // integrator wrote in the config and never implies it probed them.
+        Line::from(format!(
+            " tib      : {}",
+            if app.tib_count > 0 {
+                format!(
+                    "{} declared behind the WIB — per-TIB state not probed",
+                    app.tib_count
+                )
+            } else {
+                String::from("— not declared (F4 settings)")
+            }
+        )),
         Line::from(format!(" profile  : {}", app.profile)),
         Line::from(format!(" run      : {}", app.run_id)),
         Line::from(Span::styled(
@@ -693,6 +709,120 @@ fn draw_mode_picker(app: &App, f: &mut Frame, area: Rect) {
     f.render_widget(Clear, rect);
     f.render_widget(
         Paragraph::new(body).block(t.modal_block().title(" mode ")),
+        rect,
+    );
+}
+
+/// The station settings overlay (`F4`, engineer only): the draft of
+/// `mcu_devices.toml` as a flat field list — device settings first, then one
+/// block of six fields per link. Enter edits the cursor's field in place,
+/// `s` writes the file once the whole draft validates, so the poller never
+/// sees a half-typed config and a refused save changes nothing.
+fn draw_settings_overlay(app: &App, f: &mut Frame, area: Rect) {
+    let t = &app.theme;
+    let Some(s) = app.settings.as_ref() else {
+        return;
+    };
+    let fs = settings::fields(s.draft.mcu.len());
+
+    // Display rows: a section header before each section's first field, then
+    // one row per field. The cursor only ever lands on field rows.
+    #[derive(Clone)]
+    enum SRow {
+        Head(String),
+        Field(usize),
+    }
+    let mut rows: Vec<SRow> = Vec::new();
+    let mut last: Option<String> = None;
+    for (idx, fld) in fs.iter().enumerate() {
+        let section = fld.section(&s.draft);
+        if last.as_deref() != Some(section.as_str()) {
+            rows.push(SRow::Head(section.clone()));
+        }
+        last = Some(section);
+        rows.push(SRow::Field(idx));
+    }
+
+    // Borders (2) + three footer lines (refusal, field hint, keys). When the
+    // list is taller than the box the window follows the cursor, and a
+    // section header is restated at its top so no visible row is ever
+    // orphaned from its link.
+    let max_h = area.height.saturating_sub(2).max(6);
+    let vis = max_h.saturating_sub(5) as usize;
+    let sel_row = rows
+        .iter()
+        .position(|r| matches!(r, SRow::Field(i) if *i == s.sel))
+        .unwrap_or(0);
+    let start = if sel_row >= vis { sel_row + 1 - vis } else { 0 };
+    let end = (start + vis).min(rows.len());
+    let mut window: Vec<SRow> = rows[start..end].to_vec();
+    if start > 0 {
+        if let Some(SRow::Field(i)) = rows.get(start) {
+            window.insert(0, SRow::Head(fs[*i].section(&s.draft)));
+            window.pop();
+        }
+    }
+    let h = (window.len() + 5) as u16;
+
+    let mut body: Vec<Line<'static>> = Vec::new();
+    for r in &window {
+        match r {
+            SRow::Head(text) => body.push(Line::from(Span::styled(text.clone(), t.muted()))),
+            SRow::Field(idx) => {
+                let fld = fs[*idx];
+                let selected = *idx == s.sel;
+                let editing = selected && s.editing;
+                // Absent data renders as absent data: an empty field shows
+                // the dash, never a blank that could pass for "set to nothing".
+                let value = if editing {
+                    format!("{}{}", s.buf, icon::CURSOR)
+                } else {
+                    let v = fld.get(&s.draft);
+                    if v.is_empty() {
+                        String::from("—")
+                    } else {
+                        ellipsize(&v, 34)
+                    }
+                };
+                body.push(Line::from(vec![
+                    Span::styled(
+                        if selected { icon::ACTIVE } else { " " },
+                        if selected { t.accent() } else { t.muted() },
+                    ),
+                    Span::styled(format!("{:<18}", fld.label()), t.muted()),
+                    Span::styled(value, if editing { t.accent() } else { Style::default() }),
+                ]));
+            }
+        }
+    }
+    // The three footer lines are fixed so the box does not jump while
+    // editing: the refusal (or a blank), the cursor field's hint, the keys.
+    match &s.err {
+        Some(e) => body.push(Line::from(Span::styled(
+            format!(" {} {e}", icon::FAULT),
+            t.err(),
+        ))),
+        None => body.push(Line::from("")),
+    }
+    let hint = fs.get(s.sel).map(|f| f.hint()).unwrap_or("");
+    body.push(Line::from(Span::styled(format!(" {hint}"), t.muted())));
+    let keys = if s.editing {
+        "type · Enter commit · Esc cancel edit"
+    } else {
+        "j/k move · Enter edit · a add link · x remove · s save · Esc close"
+    };
+    body.push(Line::from(Span::styled(format!(" {keys}"), t.muted())));
+
+    let w = 72.min(area.width.saturating_sub(4));
+    let rect = centered(w, h, area);
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(body).block(
+            t.modal_block().title(format!(
+                " station settings — engineer{} ",
+                if s.dirty { "  · unsaved" } else { "" }
+            )),
+        ),
         rect,
     );
 }
@@ -1124,6 +1254,7 @@ fn hint_strings(app: &App) -> Vec<String> {
         String::from("d/u:page"),
         String::from("f:follow"),
         String::from("v:visual"),
+        String::from("F4:settings"),
         String::from("?:help"),
         String::from("q:quit"),
     ]
@@ -1148,7 +1279,7 @@ fn draw_help(t: &Theme, f: &mut Frame) {
         Line::from(" h / l    pane left/right       j/k down / select site"),
         Line::from(" d / u    half-page             gg/G top/bottom · f follow"),
         Line::from(" Enter    site detail (when the pane is folded, < 100 cols)"),
-        Line::from(" F2       station health        F3  engineering trace — engineer (L)"),
+        Line::from(" F2 health · F3 trace — engineer · F4 settings — engineer edits"),
         Line::from(" v        visual mode: j/k extend · y yank to clipboard"),
         Line::from(" ?  this help    L  sign in/out   q / Ctrl+C  quit"),
         Line::from(" Esc      close help/overlay, leave visual — never quits"),
@@ -1439,6 +1570,82 @@ mod tests {
         assert!(!text.contains("hunter2"), "the password must never render");
         assert!(text.contains("******"), "one star per character");
         assert!(text.contains("bpic users add"), "the overlay names the account source");
+    }
+
+    /// The settings overlay (`F4`) renders the draft as a field list: the
+    /// device section, one block of six fields per link, the cursor marker on
+    /// the selected field, and the keys. What the engineer edits is exactly
+    /// what the poller will read — the draft comes from the config file.
+    #[test]
+    fn the_settings_overlay_renders_the_draft_and_the_cursor() {
+        let mut app = App::new("R1", 2, "run-settings");
+        app.session = Some(Session { name: "eng1".into(), role: Role::Engineer });
+        let draft: crate::mcu::config::DeviceConfig =
+            toml::from_str(crate::mcu::config::SAMPLE_CONFIG).unwrap();
+        app.settings = Some(super::super::settings::Settings {
+            draft,
+            sel: 3, // tib_count
+            editing: false,
+            buf: String::new(),
+            err: None,
+            dirty: true,
+            discard_armed: false,
+        });
+        let text = render(&mut app, 120, 30).join("\n");
+        assert!(text.contains("station settings"), "got:\n{text}");
+        assert!(text.contains("[device]"), "the device section:\n{text}");
+        assert!(text.contains("tib_count"), "the declared-TIB field:\n{text}");
+        assert!(text.contains("[link 1:"), "the link section:\n{text}");
+        assert!(
+            text.contains(&format!("{}tib_count", icon::ACTIVE)),
+            "the cursor marks the selected field (adjacent, like the tab row):\n{text}"
+        );
+        assert!(text.contains("unsaved"), "a dirty draft says so:\n{text}");
+    }
+
+    /// The mono tier keeps the settings overlay fully readable: every field
+    /// name, value, hint and key survives with no colour at all — dropping
+    /// colour must drop no information.
+    #[test]
+    fn the_settings_overlay_survives_mono() {
+        let mut app = App::new("R1", 2, "run-settings-mono");
+        app.theme = Theme::mono();
+        app.session = Some(Session { name: "eng1".into(), role: Role::Engineer });
+        let draft: crate::mcu::config::DeviceConfig =
+            toml::from_str(crate::mcu::config::SAMPLE_CONFIG).unwrap();
+        app.settings = Some(super::super::settings::Settings {
+            draft,
+            sel: 5, // the link's transport field
+            editing: false,
+            buf: String::new(),
+            err: None,
+            dirty: false,
+            discard_armed: false,
+        });
+        let text = render(&mut app, 120, 30).join("\n");
+        assert!(text.contains("poll_interval_ms"), "got:\n{text}");
+        assert!(text.contains("j/k move"), "the keys survive mono:\n{text}");
+        assert!(
+            text.contains(&format!("{}transport", icon::ACTIVE)),
+            "the cursor survives mono:\n{text}"
+        );
+    }
+
+    /// The health overlay states the TIB count as declared — and when nothing
+    /// is declared it says so plainly, never as a misleading zero.
+    #[test]
+    fn health_states_the_tib_count_as_declared() {
+        let mut app = App::new("R1", 2, "run-tib");
+        app.health_open = true;
+        let text = render(&mut app, 120, 30).join("\n");
+        assert!(
+            text.contains("tib      : — not declared"),
+            "the undeclared state renders as absent data:\n{text}"
+        );
+        app.tib_count = 4;
+        let text = render(&mut app, 120, 30).join("\n");
+        assert!(text.contains("4 declared behind the WIB"), "got:\n{text}");
+        assert!(text.contains("not probed"), "the honest caveat:\n{text}");
     }
 
     /// Every verdict carries its symbol beside its word — the word is the

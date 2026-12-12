@@ -12,6 +12,7 @@
 //! never new authority.
 
 mod draw;
+mod settings;
 mod state;
 mod theme;
 
@@ -384,6 +385,7 @@ fn start_mcu_monitor(app: &mut App) {
     app.mcu_cfg_path = path.clone();
     let (cfg, notice) = crate::mcu::config::load_or_create_sample(&path);
     app.mcu_cfg_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    app.tib_count = cfg.device.tib_count;
 
     let base_note = match notice {
         Some(n) => n,
@@ -467,6 +469,7 @@ fn check_mcu_reload(app: &mut App) -> bool {
     app.mcu_cfg_mtime = Some(mtime);
     match crate::mcu::config::load(&app.mcu_cfg_path) {
         Ok(cfg) => {
+            app.tib_count = cfg.device.tib_count;
             if let Some(shared) = &app.mcu_shared {
                 if let Ok(mut guard) = shared.lock() {
                     *guard = cfg.clone();
@@ -705,9 +708,15 @@ fn event_loop(
         }
         match event::read().map_err(io_err)? {
             Event::Mouse(m) => {
-                // Help modal, detail overlay, and health/trace overlays trap
-                // focus: a click must not land on the panes hidden behind them.
-                if app.help || app.detail_open || app.health_open || app.trace_open {
+                // Help modal, detail overlay, and health/trace/settings
+                // overlays trap focus: a click must not land on the panes
+                // hidden behind them.
+                if app.help
+                    || app.detail_open
+                    || app.health_open
+                    || app.trace_open
+                    || app.settings.is_some()
+                {
                     continue;
                 }
                 use crossterm::event::MouseEventKind;
@@ -881,6 +890,14 @@ fn event_loop(
                     continue;
                 }
 
+                // The settings overlay traps focus: its keys move the cursor,
+                // edit fields, add/remove links and save; every other key is
+                // swallowed so console navigation cannot run behind it.
+                if app.settings.is_some() {
+                    settings::on_key(app, key);
+                    continue;
+                }
+
                 // Esc is the UI escape hatch, never "quit": one press takes
                 // the innermost step that applies — close help, then the
                 // detail overlay, then leave visual mode. `q` remains the
@@ -983,6 +1000,10 @@ fn event_loop(
                             );
                         }
                     }
+                    // Station settings (F4): the config surface, engineer
+                    // territory — `settings::open` refuses with the reason
+                    // for anyone else, exactly like the trace above.
+                    KeyCode::F(4) => settings::open(app),
                     // `L`: sign in when nobody is signed in, sign out when
                     // somebody is. Both are one keystroke; signing out never
                     // needs confirmation because signing back in is equally
@@ -1525,5 +1546,55 @@ mod tests {
             ..Default::default()
         };
         assert!(restore_mode(&mut app, &sim).is_none());
+    }
+
+    /// The declared TIB count reaches the console at startup: the health
+    /// overlay and the settings draft both read what the config file states,
+    /// so a station that declared its TIBs never renders as "not declared".
+    #[test]
+    fn startup_syncs_the_declared_tib_count() {
+        let dd = temp_data_dir("tib-start");
+        std::fs::write(
+            dd.join("mcu_devices.toml"),
+            "[device]\ntib_count = 4\n[[mcu]]\nlabel = \"WIB\"\nport = \"COM3\"\n",
+        )
+        .unwrap();
+        let mut app = App::new("cyg", 1, "R-T");
+        app.data_dir = dd.clone();
+        start_mcu_monitor(&mut app);
+        assert_eq!(app.tib_count, 4);
+        std::fs::remove_dir_all(&dd).ok();
+    }
+
+    /// A config changed behind the console (an engineer editing the file in
+    /// another editor) hot-reloads: the declared TIB count follows the file,
+    /// never a stale copy in memory.
+    #[test]
+    fn an_external_config_edit_reloads_the_tib_count() {
+        let dd = temp_data_dir("tib-reload");
+        let path = dd.join("mcu_devices.toml");
+        std::fs::write(
+            &path,
+            "[device]\n[[mcu]]\nlabel = \"WIB\"\nport = \"COM3\"\n",
+        )
+        .unwrap();
+        let mut app = App::new("cyg", 1, "R-T");
+        app.data_dir = dd.clone();
+        start_mcu_monitor(&mut app);
+        assert_eq!(app.tib_count, 0, "nothing declared yet");
+
+        // An outside edit: declare 6 TIBs behind the WIB. The short sleep is
+        // the honest simulation of "later": two writes inside one clock tick
+        // share an mtime, and the reload check compares mtimes.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(
+            &path,
+            "[device]\ntib_count = 6\n[[mcu]]\nlabel = \"WIB\"\nport = \"COM3\"\n",
+        )
+        .unwrap();
+        assert!(check_mcu_reload(&mut app), "the mtime changed");
+        assert_eq!(app.tib_count, 6);
+        assert!(app.mcu_note.contains("config reloaded"), "{}", app.mcu_note);
+        std::fs::remove_dir_all(&dd).ok();
     }
 }

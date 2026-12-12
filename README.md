@@ -71,7 +71,9 @@ top/bottom · `f` follow · `Enter` site detail (when the detail pane is folded
 away on a narrow terminal, < 100 cols) · `M` station-mode picker · `L`
 sign in/out · `F2` station health · `F3`
 engineering trace (the raw event journal — the audit view; needs an
-engineer sign-in, see below) · `v` visual mode
+engineer sign-in, see below) · `F4` station
+settings (edit `mcu_devices.toml` in place — engineer only, see below) ·
+`v` visual mode
 (`j`/`k` extend the selection, `y` yanks the selected lines to the system
 clipboard) · `?`/`F1` help · `Esc` closes help / overlay / leaves visual mode
 — never quits; only `q` (or Ctrl+C) quits, and while a run is in flight the
@@ -94,14 +96,20 @@ cargo run -p bpic -- users list        # names + roles, never secrets
 cargo run -p bpic -- users remove --name eng1
 ```
 
-The engineering trace (`F3`) needs a verified engineer; everything an
+The engineering trace (`F3`) and the station settings (`F4`) need a verified
+engineer; everything an
 operator needs day to day (run, reset, scenario, filter, panes, MCU monitor,
 health) stays open — the operator console is minimal by being sufficient, not
 by being locked. The signed-in identity shows in the header
 (`user:eng1(ENG)`, or `user:—` when nobody is). Passwords are stored only as
 salted SHA-256 hashes (file chmod 600 on unix), and a sign-in deliberately
 never survives a restart — a privileged session that outlived a reboot would
-be an unattended engineer seat.
+be an unattended engineer seat. The settings screen (`F4`) is the console's
+config surface: every `[device]` and `[[mcu]]` field editable in place,
+links added (`a`) and removed (`x`), and `s` writes the file only after the
+whole draft validates — a refused save writes nothing and says why inside
+the overlay. Closing a dirty draft needs two `Esc` presses (the first
+announces the discard), the same contract as the two-press quit.
 
 **MCU Links pane**: one row per link the PC owns — on this station
 that is the WIB on COM3 (the many TIBs sit behind the WIB and are not PC
@@ -171,6 +179,7 @@ entries:
 name = "BPIC WIB station"
 poll_interval_ms = 1000   # full sweep cadence
 probe_timeout_ms = 500    # per-MCU wait for '_done'
+tib_count = 4             # declared TIBs behind the WIB; 0 = not declared
 
 [[mcu]]
 label = "WIB"
@@ -193,7 +202,13 @@ transport = "tcp"
 address = "192.168.1.10:7000"   # only if this station actually has one
 ```
 
-Saving an edit hot-reloads the pane within ~2 s — no restart. Each sweep
+Saving an edit hot-reloads the pane within ~2 s — no restart. The settings
+screen (`F4`, engineer) edits this same file in place, so there is one
+definition of the truth and no parallel store. `tib_count` is a *declared*
+station fact: the health overlay (`F2`) shows it as declared — "4 declared
+behind the WIB — per-TIB state not probed" — and the console never probes
+per-TIB state (reaching an individual TIB through the WIB stays unscripted
+until verified frames exist). Each sweep
 opens every link fresh (`CreateFile` per probe for serial, a fresh TCP
 connection for `tcp` entries — either way no stale-response hazard),
 sends `<probe_cmd>\n` (CYG contract: `tt_*` commands are LF-terminated) and

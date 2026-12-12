@@ -481,6 +481,16 @@ pub struct App {
     /// Engineering-trace overlay (`F3`, Rev5 §4): the raw event journal, audit
     /// view — every recorded fact with its envelope, for diagnosis.
     pub trace_open: bool,
+    /// Station-settings overlay (`F4`): the draft of `mcu_devices.toml` an
+    /// engineer edits in place. `None` when closed — closing discards the
+    /// draft, `s` is the only way anything reaches disk. See `tui::settings`.
+    pub settings: Option<super::settings::Settings>,
+    /// Declared TIB count behind the WIB (0 = not declared) — `[device]
+    /// tib_count` in `mcu_devices.toml`, synced at startup, on hot-reload and
+    /// on a settings save. A *stated* station fact: the health overlay shows
+    /// it as declared, and the console never probes per-TIB state (no verified
+    /// WIB fan-out frame exists).
+    pub tib_count: u32,
     /// First `q`/Ctrl+C while a run is in flight arms the quit; the second
     /// press quits (the run's journal would not be written — losing it must
     /// be a conscious act).
@@ -578,6 +588,8 @@ impl App {
             detail_open: false,
             health_open: false,
             trace_open: false,
+            settings: None,
+            tib_count: 0,
             quit_armed: false,
             filter: String::new(),
             filtering: false,
