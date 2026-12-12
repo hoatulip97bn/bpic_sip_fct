@@ -33,6 +33,12 @@ pub const R1_CAPABILITIES: &[&str] = &[
 /// `tools::lint` checks both lists so an unknown rule cannot reach a journal).
 pub const R1_RULES: &[&str] = &["station_profile.expected_fixture", "calibration.required"];
 
+/// Measure functions the R1 backends implement (flow lint allow-list for
+/// `op: measure` items). Compared case-insensitively, as the vendor does.
+/// Empty until the SIM backend speaks the CYG function vocabulary — until then
+/// lint refuses every measure function, which is the honest answer.
+pub const R1_FUNCTIONS: &[&str] = &[];
+
 /// Map CLI scenario names to sim scenarios.
 pub fn scenario_from(name: &str) -> Result<bpic_sim::Scenario, String> {
     use bpic_sim::Scenario;

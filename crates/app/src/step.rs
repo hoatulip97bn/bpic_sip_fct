@@ -85,6 +85,38 @@ impl StepOutcome {
     }
 }
 
+/// A CYG plan item, resolved for execution: the function to call, its
+/// parameters, its limits, what to capture, and the codes the journal and the
+/// result summary carry. Mirrors one row of a CYG test-plan CSV (evidence:
+/// `sequence.py::TestItem`); `tid` is the step's name.
+#[derive(Debug, Clone)]
+pub struct MeasureSpec {
+    pub function: String,
+    pub param1: Option<String>,
+    pub param2: Option<String>,
+    pub capture: Option<String>,
+    pub limits: Option<bpic_flow::Limits>,
+    pub timeout_ms: u64,
+    pub sbin: Option<String>,
+    pub errorcode: Option<String>,
+    pub visible: bool,
+    pub group: Option<String>,
+    pub description: String,
+    pub run_if: Option<(String, String)>,
+}
+
+/// A measure item with its parameters resolved — the executor substitutes
+/// `[[var]]` from the run's variables before the backend dispatches, exactly
+/// where the vendor fills a row's kwargs from its variables before the engine
+/// call (`sequencer.py::run_test`). Backends never see placeholder syntax.
+#[derive(Debug, Clone)]
+pub struct MeasureCall {
+    pub function: String,
+    pub param1: Option<String>,
+    pub param2: Option<String>,
+    pub timeout_ms: u64,
+}
+
 /// One executable step, resolved from the recipe.
 #[derive(Debug, Clone)]
 pub struct PlanStep {
@@ -92,6 +124,8 @@ pub struct PlanStep {
     pub name: String,
     pub capability: Option<String>,
     pub rule_ref: Option<String>,
+    /// Present for `op: measure` steps — the CYG-faithful item semantics.
+    pub measure: Option<MeasureSpec>,
     pub skipped: bool,
 }
 
@@ -129,11 +163,42 @@ impl StepPlan {
                     name: step_name(s, i),
                     capability: match s {
                         IrStep::Capture { capability, .. } => Some(capability.clone()),
-                        IrStep::Validate { .. } => None,
+                        _ => None,
                     },
                     rule_ref: match s {
                         IrStep::Validate { rule_ref, .. } => Some(rule_ref.clone()),
-                        IrStep::Capture { .. } => None,
+                        _ => None,
+                    },
+                    measure: match s {
+                        IrStep::Measure {
+                            function,
+                            param1,
+                            param2,
+                            capture,
+                            limits,
+                            timeout_ms,
+                            sbin,
+                            errorcode,
+                            visible,
+                            group,
+                            description,
+                            run_if,
+                            ..
+                        } => Some(MeasureSpec {
+                            function: function.clone(),
+                            param1: param1.clone(),
+                            param2: param2.clone(),
+                            capture: capture.clone(),
+                            limits: limits.clone(),
+                            timeout_ms: *timeout_ms,
+                            sbin: sbin.clone(),
+                            errorcode: errorcode.clone(),
+                            visible: *visible,
+                            group: group.clone(),
+                            description: description.clone(),
+                            run_if: run_if.clone(),
+                        }),
+                        _ => None,
                     },
                     skipped: s.skipped(),
                 })
@@ -175,6 +240,10 @@ pub struct EventSink {
     /// re-stamped to the site this sink belongs to, so a multi-site console can
     /// group events without rewriting them afterwards.
     site: Option<u16>,
+    /// The value the most recent `measurement` carried, staged for the step
+    /// that asked for it. Limit judgement and the fail summary quote what was
+    /// actually measured — never a value left over from an earlier step.
+    last_value: Option<String>,
 }
 
 impl EventSink {
@@ -185,6 +254,7 @@ impl EventSink {
             pending_value: None,
             stream: None,
             site: None,
+            last_value: None,
         }
     }
 
@@ -199,6 +269,7 @@ impl EventSink {
             pending_value: None,
             stream: None,
             site: None,
+            last_value: None,
         }
     }
 
@@ -223,6 +294,15 @@ impl EventSink {
         kind: EventKind,
         payload: serde_json::Value,
     ) -> Result<&RunEvent> {
+        // A measurement stages its value for the step's own judgement. A null
+        // value (measured, but nothing to report) stages nothing. Staged before
+        // the payload is moved into the event.
+        if matches!(kind, EventKind::Measurement) {
+            self.last_value = payload
+                .get("value")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
         let e = self.ev.event(self.site.unwrap_or(site), kind, payload);
         self.events.push(e.clone());
         if let Some(tx) = &self.stream {
@@ -270,6 +350,26 @@ pub trait StepBackend {
         vars: &Vars,
         sink: &mut EventSink,
     ) -> Result<StepOutcome>;
+
+    /// Perform one CYG-style measure item: dispatch the step's function with
+    /// its resolved parameters, journal the exchange, and report how it went.
+    /// The value the item measured is staged as a `measurement` event (the
+    /// executor picks it up from there for capture and limit judgement).
+    ///
+    /// The default refuses: a backend that cannot perform the item says so in
+    /// the journal, it never passes silently. The rule this module is built on —
+    /// unknown is refused, never guessed.
+    fn measure(
+        &mut self,
+        _step: &PlanStep,
+        call: &MeasureCall,
+        _sink: &mut EventSink,
+    ) -> Result<StepOutcome> {
+        Ok(StepOutcome::Refused(format!(
+            "function '{}' is not implemented by this backend",
+            call.function
+        )))
+    }
 }
 
 /// May a step run, or should the run stop here?
@@ -333,6 +433,18 @@ impl StepGate for AbortGate {
     }
 }
 
+/// One item that did not pass, in the shape the vendor's fail summary needs:
+/// `errorcode,low,high,value` per failed item (`sequencer.py::run_test`).
+#[derive(Debug, Clone)]
+pub struct FailItem {
+    pub step: String,
+    pub sbin: Option<String>,
+    pub errorcode: Option<String>,
+    pub low: Option<String>,
+    pub high: Option<String>,
+    pub value: Option<String>,
+}
+
 /// The result of running a plan.
 #[derive(Debug)]
 pub struct FlowResult {
@@ -340,6 +452,9 @@ pub struct FlowResult {
     pub outcomes: Vec<(PlanStep, StepOutcome)>,
     /// The step the flow stopped at, if it did not run to completion.
     pub stopped_at: Option<(PlanStep, StepOutcome)>,
+    /// Every item that did not pass, in order — the fail summary material, with
+    /// the plan's own bin codes attached.
+    pub fail_items: Vec<FailItem>,
 }
 
 impl FlowResult {
@@ -355,6 +470,57 @@ impl FlowResult {
             .find(|(_, o)| !o.passed())
             .and_then(|(_, o)| o.reason())
     }
+
+    /// The vendor's failItemsSummary: `errorcode,low,high,value` per failed
+    /// item, `;`-joined. Missing fields stay empty exactly where the vendor's
+    /// would be empty — the summary quotes the plan, it never fills gaps.
+    pub fn summary(&self) -> String {
+        self.fail_items
+            .iter()
+            .map(|f| {
+                format!(
+                    "{},{},{},{}",
+                    f.errorcode.as_deref().unwrap_or(""),
+                    f.low.as_deref().unwrap_or(""),
+                    f.high.as_deref().unwrap_or(""),
+                    f.value.as_deref().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+}
+
+/// Substitute the `[[var]]` placeholders of a parameter from the run's
+/// variables — the vendor fills a row's kwargs from its variables before the
+/// call (`sequencer.py::run_test`). `None` when a placeholder names a variable
+/// nothing initialized: the compiler refuses that at load time, so this is a
+/// guard, not a path.
+fn resolve_param(template: &str, vars: &Vars) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = template;
+    loop {
+        let start = match rest.find("[[") {
+            Some(s) => s,
+            None => {
+                out.push_str(rest);
+                return Some(out);
+            }
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = match after.find("]]") {
+            Some(e) => e,
+            None => {
+                // Unterminated placeholder: not a variable reference. The
+                // compiler's bracket scan agrees, so this passes through.
+                out.push_str(&rest[start..]);
+                return Some(out);
+            }
+        };
+        out.push_str(vars.get(after[..end].trim())?);
+        rest = &after[end + 2..];
+    }
 }
 
 /// Run a plan step by step, journaling each boundary.
@@ -369,6 +535,7 @@ pub fn execute(
 ) -> Result<FlowResult> {
     let mut vars = Vars::default();
     let mut outcomes = Vec::new();
+    let mut fail_items = Vec::new();
     for step in &plan.steps {
         sink.enter_step(step);
 
@@ -404,31 +571,195 @@ pub fn execute(
                     return Ok(FlowResult {
                         outcomes,
                         stopped_at: Some((step.clone(), StepOutcome::Stopped(reason))),
+                        fail_items: Vec::new(),
                     });
                 }
             }
         }
 
-        sink.emit(
-            0,
-            EventKind::StepBegin,
-            serde_json::json!({"recipe": plan.recipe_id, "index": step.index}),
-        )?;
+        // The CYG KEY/VAL filter: the item runs only while its variable holds
+        // the authored value (sequence.py::should_run). The vendor drops a
+        // filtered-out item without a word; the journal keeps the fact — a
+        // step that vanished from the journal is a step nobody can audit.
+        if let Some((var, expected)) =
+            step.measure.as_ref().and_then(|m| m.run_if.as_ref())
+        {
+            if vars.get(var) != Some(expected.as_str()) {
+                sink.emit(
+                    0,
+                    EventKind::StepSkipped,
+                    serde_json::json!({
+                        "step": step.name,
+                        "reason": format!("filter not met: {var} is {:?}, expected {expected:?}", vars.get(var)),
+                        "index": step.index,
+                    }),
+                )?;
+                // Nothing ran and nothing failed — the item was filtered, exactly
+                // as in the vendor.
+                outcomes.push((step.clone(), StepOutcome::Pass));
+                sink.leave_step();
+                continue;
+            }
+        }
 
-        let outcome = match (&step.capability, &step.rule_ref) {
-            (Some(_), None) => backend.capture(step, &mut vars, sink)?,
-            (None, Some(_)) => backend.validate(step, &vars, sink)?,
-            // A step that is neither a capture nor a rule is an authoring bug,
-            // not something to run around.
+        // Each step judges the value *it* measured: a stale value from an
+        // earlier step must never leak into this one's summary or verdict.
+        sink.last_value = None;
+
+        // Resolve `[[var]]` parameters once, here, where the variables live —
+        // the vendor fills a row's kwargs from its variables before the engine
+        // call. The compiler refuses placeholders no earlier step initializes;
+        // if one still shows up at run time, the step is refused, not sent to
+        // the device half-resolved.
+        let mut measure_call = None;
+        if let Some(m) = &step.measure {
+            let p1 = match m.param1.as_deref() {
+                Some(t) => match resolve_param(t, &vars) {
+                    Some(v) => Some(v),
+                    None => {
+                        let reason = format!(
+                            "parameter '{t}' references a variable that was never initialized"
+                        );
+                        sink.emit(
+                            0,
+                            EventKind::StepEnd,
+                            serde_json::json!({"outcome": "refused", "reason": reason, "function": m.function}),
+                        )?;
+                        sink.leave_step();
+                        outcomes.push((step.clone(), StepOutcome::Refused(reason)));
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            measure_call = Some(MeasureCall {
+                function: m.function.clone(),
+                param1: p1,
+                param2: m.param2.clone(),
+                timeout_ms: m.timeout_ms,
+            });
+        }
+
+        // step_begin carries the plan's own metadata for a measure item, so the
+        // journal names what is about to run the way a CYG ITEM_START does.
+        let begin = match (&step.measure, &measure_call) {
+            (Some(m), Some(call)) => serde_json::json!({
+                "recipe": plan.recipe_id,
+                "index": step.index,
+                "function": call.function,
+                "timeout_ms": call.timeout_ms,
+                "visible": m.visible,
+                "group": m.group,
+            }),
+            _ => serde_json::json!({"recipe": plan.recipe_id, "index": step.index}),
+        };
+        sink.emit(0, EventKind::StepBegin, begin)?;
+
+        let mut outcome = match (&step.capability, &step.rule_ref, &measure_call) {
+            (Some(_), None, None) => backend.capture(step, &mut vars, sink)?,
+            (None, Some(_), None) => backend.validate(step, &vars, sink)?,
+            (None, None, Some(call)) => backend.measure(step, call, sink)?,
+            // A step that is none of the three is an authoring bug, not
+            // something to run around.
             _ => StepOutcome::Refused("step has no capability and no rule".into()),
         };
+
+        // The vendor captures the returned value when the device-level answer
+        // passed, *before* the limit judgement — a failed limit still leaves the
+        // measured value in the variables (sequence.py::run_test). Faithful.
+        if outcome.passed() {
+            if let (Some(name), Some(value)) = (
+                step.measure.as_ref().and_then(|m| m.capture.as_deref()),
+                sink.last_value.clone(),
+            ) {
+                vars.set(name.to_string(), value);
+            }
+        }
+
+        // Limit judgement — only on a device-level pass, exactly where the
+        // vendor applies judge_pass (sequence.py::TestItem.match/between). The
+        // value judged is what the step itself measured, or the judgement fails
+        // with a reason instead of pretending to have something to compare.
+        if outcome.passed() {
+            if let Some(limits) = step.measure.as_ref().and_then(|m| m.limits.as_ref()) {
+                let judged = match sink.last_value.as_deref() {
+                    None => Err("no value returned to judge against limits".to_string()),
+                    Some(val) => match limits.judge {
+                        bpic_flow::Judge::Match => {
+                            let target = val.trim();
+                            if limits.low.split("||").any(|a| a.trim() == target) {
+                                Ok(())
+                            } else {
+                                Err(format!(
+                                    "value '{val}' not in allowed set '{}'",
+                                    limits.low
+                                ))
+                            }
+                        }
+                        bpic_flow::Judge::Between => {
+                            match (
+                                val.trim().parse::<f64>(),
+                                limits.low.trim().parse::<f64>(),
+                                limits.high.trim().parse::<f64>(),
+                            ) {
+                                (Ok(v), Ok(lo), Ok(hi)) if lo <= v && v <= hi => Ok(()),
+                                (Ok(_), _, _) => Err(format!(
+                                    "value '{val}' outside limits [{}, {}]",
+                                    limits.low, limits.high
+                                )),
+                                _ => Err(format!(
+                                    "value '{val}' is not a number; limits [{}, {}] require one",
+                                    limits.low, limits.high
+                                )),
+                            }
+                        }
+                    },
+                };
+                if let Err(reason) = judged {
+                    outcome = StepOutcome::Fail(reason);
+                }
+            }
+        }
 
         let mut end = serde_json::json!({"outcome": outcome.tag()});
         if let Some(reason) = outcome.reason() {
             end["reason"] = serde_json::Value::String(reason.to_string());
         }
+        if let Some(m) = &step.measure {
+            end["function"] = serde_json::Value::String(m.function.clone());
+            end["timeout_ms"] = serde_json::json!(m.timeout_ms);
+            end["visible"] = serde_json::json!(m.visible);
+            end["group"] = serde_json::json!(m.group);
+            end["sbin"] = serde_json::json!(m.sbin);
+            end["errorcode"] = serde_json::json!(m.errorcode);
+            // The measured value, as the vendor's ITEM_FINISH reports it.
+            end["value"] = serde_json::json!(sink.last_value);
+            if let Some(l) = &m.limits {
+                end["limits"] = serde_json::json!({
+                    "low": l.low,
+                    "high": l.high,
+                    "judge": format!("{:?}", l.judge),
+                });
+            }
+        }
         sink.emit(0, EventKind::StepEnd, end)?;
         sink.leave_step();
+
+        // Fail-summary material: the vendor's failItemsSummary line per failed
+        // item. Only measured failures belong in it — a refusal (the station
+        // could not perform the item) or an operator stop is a different fact,
+        // and the summary must not report it as if the DUT had failed.
+        if matches!(outcome, StepOutcome::Fail(_)) {
+            let m = step.measure.as_ref();
+            fail_items.push(FailItem {
+                step: step.name.clone(),
+                sbin: m.and_then(|m| m.sbin.clone()),
+                errorcode: m.and_then(|m| m.errorcode.clone()),
+                low: m.and_then(|m| m.limits.as_ref()).map(|l| l.low.clone()),
+                high: m.and_then(|m| m.limits.as_ref()).map(|l| l.high.clone()),
+                value: sink.last_value.clone(),
+            });
+        }
 
         let stopped = !outcome.passed();
         outcomes.push((step.clone(), outcome.clone()));
@@ -436,12 +767,14 @@ pub fn execute(
             return Ok(FlowResult {
                 outcomes,
                 stopped_at: Some((step.clone(), outcome)),
+                fail_items,
             });
         }
     }
     Ok(FlowResult {
         outcomes,
         stopped_at: None,
+        fail_items,
     })
 }
 
@@ -959,5 +1292,316 @@ recipes:
         assert_eq!(plan.get(0).unwrap().name, "fixture_sn");
         assert_eq!(plan.get(1).unwrap().name, "fixture_sn");
         assert!(plan.get(2).is_none());
+    }
+
+    // ---- CYG-faithful measure items in the executor ----
+
+    /// A backend that answers measure items from a script: each entry is the
+    /// value the device returns for one call, in order. `None` means the
+    /// device did not answer (a refusal, never a pass).
+    struct ScriptedMeasure {
+        replies: Vec<Option<String>>,
+        /// What was actually dispatched: (function, resolved param1).
+        calls: Vec<(String, Option<String>)>,
+    }
+
+    impl StepBackend for ScriptedMeasure {
+        // The test plans below only dispatch measure items; a capture or rule
+        // reaching this backend is a test bug, answered with a refusal.
+        fn capture(
+            &mut self,
+            _step: &PlanStep,
+            _vars: &mut Vars,
+            _sink: &mut EventSink,
+        ) -> Result<StepOutcome> {
+            Ok(StepOutcome::Refused("scripted backend: no captures".into()))
+        }
+
+        fn validate(
+            &mut self,
+            _step: &PlanStep,
+            _vars: &Vars,
+            _sink: &mut EventSink,
+        ) -> Result<StepOutcome> {
+            Ok(StepOutcome::Refused("scripted backend: no rules".into()))
+        }
+
+        fn measure(
+            &mut self,
+            _step: &PlanStep,
+            call: &MeasureCall,
+            sink: &mut EventSink,
+        ) -> Result<StepOutcome> {
+            self.calls
+                .push((call.function.clone(), call.param1.clone()));
+            sink.emit(
+                0,
+                EventKind::CommandTx,
+                serde_json::json!({"cmd": call.function, "param1": call.param1}),
+            )?;
+            let value = if self.replies.is_empty() {
+                None
+            } else {
+                self.replies.remove(0)
+            };
+            match value {
+                Some(v) => {
+                    sink.emit(
+                        0,
+                        EventKind::Measurement,
+                        serde_json::json!({"key": call.function, "value": v}),
+                    )?;
+                    Ok(StepOutcome::Pass)
+                }
+                None => Ok(StepOutcome::Refused("no reply from the device".into())),
+            }
+        }
+    }
+
+    const MEASURE_PLAN_YAML: &str = r#"
+recipes:
+  - id: bpic.mcu_probe
+    steps:
+      - op: measure
+        tid: SELF_TEST
+        group: Fixture_info
+        function: MCU.selfcheck
+        low: "1"
+        high: "1"
+        timeout_ms: 5000
+        sbin: "101"
+        errorcode: "E101"
+      - op: measure
+        tid: MCU_SN
+        function: MCU.GetInfo
+        param1: MCUCB_SN
+        capture: mcu_sn
+      - op: measure
+        tid: USE_SN
+        function: MCU.GetInfo
+        param1: "[[mcu_sn]]"
+        capture: used_sn
+    evidence: [site]
+"#;
+
+    #[test]
+    fn a_measure_item_runs_its_function_captures_and_judges() {
+        let plan = plan_from(MEASURE_PLAN_YAML);
+        let mut sink = EventSink::new("R1", "A1");
+        let mut backend = ScriptedMeasure {
+            replies: vec![Some("1".into()), Some("SN-42".into()), Some("SN-42".into())],
+            calls: Vec::new(),
+        };
+        let result = execute(&plan, &mut backend, &mut sink, None).unwrap();
+        assert!(result.all_passed(), "{:?}", result.first_failure());
+        // The third step's parameter was resolved from the second step's
+        // capture — the vendor's variable flow, end to end.
+        assert_eq!(
+            backend.calls,
+            vec![
+                ("MCU.selfcheck".to_string(), None),
+                ("MCU.GetInfo".to_string(), Some("MCUCB_SN".to_string())),
+                ("MCU.GetInfo".to_string(), Some("SN-42".to_string())),
+            ]
+        );
+        // step_begin carries the plan metadata; step_end carries the verdict
+        // material: limits, codes, and the value actually measured.
+        let begins: Vec<_> = sink
+            .events()
+            .iter()
+            .filter(|e| e.kind_tag() == "step_begin")
+            .collect();
+        assert_eq!(begins[0].payload["function"], "MCU.selfcheck");
+        assert_eq!(begins[0].payload["timeout_ms"], 5000);
+        assert_eq!(begins[0].payload["group"], "Fixture_info");
+        let ends: Vec<_> = sink
+            .events()
+            .iter()
+            .filter(|e| e.kind_tag() == "step_end")
+            .collect();
+        assert_eq!(ends[0].payload["outcome"], "pass");
+        assert_eq!(ends[0].payload["value"], "1");
+        assert_eq!(ends[0].payload["limits"]["low"], "1");
+        assert_eq!(ends[0].payload["sbin"], "101");
+        assert_eq!(ends[0].payload["errorcode"], "E101");
+        assert!(result.fail_items.is_empty());
+        assert_eq!(result.summary(), "");
+    }
+
+    #[test]
+    fn a_limit_mismatch_fails_the_item_and_fills_the_fail_summary() {
+        let plan = plan_from(MEASURE_PLAN_YAML);
+        let mut sink = EventSink::new("R1", "A1");
+        let mut backend = ScriptedMeasure {
+            // The self-check answers 0 — out of limits, and the run stops there.
+            replies: vec![Some("0".into())],
+            calls: Vec::new(),
+        };
+        let result = execute(&plan, &mut backend, &mut sink, None).unwrap();
+        assert!(!result.all_passed());
+        assert_eq!(result.outcomes.len(), 1, "the run stops at the failure");
+        assert!(matches!(result.outcomes[0].1, StepOutcome::Fail(_)));
+        assert!(
+            result.first_failure().unwrap().contains("not in allowed set"),
+            "{:?}",
+            result.first_failure()
+        );
+        // The fail summary quotes the plan: errorcode,low,high,value.
+        assert_eq!(result.summary(), "E101,1,1,0");
+        let f = &result.fail_items[0];
+        assert_eq!(f.step, "SELF_TEST");
+        assert_eq!(f.sbin.as_deref(), Some("101"));
+        assert_eq!(f.value.as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn a_between_range_judges_numbers_and_rejects_non_numbers() {
+        let yaml = r#"
+recipes:
+  - id: range
+    steps:
+      - op: measure
+        tid: SLOT
+        function: fixture.getSlotID
+        low: "1"
+        high: "16"
+        capture: slot
+    evidence: [site]
+"#;
+        let plan = plan_from(yaml);
+        let mut sink = EventSink::new("R1", "A1");
+        let mut backend = ScriptedMeasure {
+            replies: vec![Some("8".into())],
+            calls: Vec::new(),
+        };
+        let result = execute(&plan, &mut backend, &mut sink, None).unwrap();
+        assert!(result.all_passed(), "{:?}", result.first_failure());
+
+        let mut sink = EventSink::new("R2", "A1");
+        let mut backend = ScriptedMeasure {
+            replies: vec![Some("20".into())],
+            calls: Vec::new(),
+        };
+        let result = execute(&plan, &mut backend, &mut sink, None).unwrap();
+        assert!(result
+            .first_failure()
+            .unwrap()
+            .contains("outside limits [1, 16]"));
+
+        // A value that is not a number fails the range, as the vendor's
+        // between() does — it never passes by being unparseable.
+        let mut sink = EventSink::new("R3", "A1");
+        let mut backend = ScriptedMeasure {
+            replies: vec![Some("slot-3".into())],
+            calls: Vec::new(),
+        };
+        let result = execute(&plan, &mut backend, &mut sink, None).unwrap();
+        assert!(result.first_failure().unwrap().contains("not a number"));
+    }
+
+    #[test]
+    fn a_run_if_filter_skips_the_item_without_running_it() {
+        let yaml = r#"
+recipes:
+  - id: filtered
+    steps:
+      - op: measure
+        tid: SPECIAL
+        function: MCU.demo
+        run_if:
+          var: mode
+          value: full
+      - op: measure
+        tid: ALWAYS
+        function: MCU.selfcheck
+        low: "1"
+        high: "1"
+    evidence: [site]
+"#;
+        let plan = plan_from(yaml);
+        let mut sink = EventSink::new("R1", "A1");
+        let mut backend = ScriptedMeasure {
+            // Only ONE reply: the filtered item must never reach the backend.
+            replies: vec![Some("1".into())],
+            calls: Vec::new(),
+        };
+        let result = execute(&plan, &mut backend, &mut sink, None).unwrap();
+        assert!(result.all_passed(), "{:?}", result.first_failure());
+        assert_eq!(backend.calls.len(), 1);
+        assert_eq!(backend.calls[0].0, "MCU.selfcheck");
+        // The filter decision is journaled — a vanished step is unauditable.
+        let tags: Vec<&str> = sink.events().iter().map(|e| e.kind_tag()).collect();
+        assert_eq!(
+            tags,
+            vec!["step_skipped", "step_begin", "command_tx", "measurement", "step_end"]
+        );
+        assert!(
+            sink.events()[0].payload["reason"]
+                .as_str()
+                .unwrap()
+                .contains("filter not met"),
+            "{:#?}",
+            sink.events()[0]
+        );
+    }
+
+    #[test]
+    fn a_placeholder_nothing_initialized_is_refused_not_sent_half_resolved() {
+        // `scanned_sn` compiles (the vendor seeds it), but a run that never
+        // scanned a traveler has no value for it: the step is refused in the
+        // journal, never dispatched with a hole in its parameter.
+        let yaml = r#"
+recipes:
+  - id: traveler
+    steps:
+      - op: measure
+        tid: LOT
+        function: MCU.GetInfo
+        param1: "[[scanned_sn]]"
+    evidence: [site]
+"#;
+        let plan = plan_from(yaml);
+        let mut sink = EventSink::new("R1", "A1");
+        let mut backend = ScriptedMeasure {
+            replies: vec![Some("x".into())],
+            calls: Vec::new(),
+        };
+        let result = execute(&plan, &mut backend, &mut sink, None).unwrap();
+        assert!(!result.all_passed());
+        assert!(backend.calls.is_empty(), "nothing reached the device");
+        assert_eq!(
+            result.outcomes[0].1.tag(),
+            "refused",
+            "a refusal is distinct from a failure"
+        );
+        assert!(sink.events()[0].payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("never initialized"));
+    }
+
+    #[test]
+    fn a_backend_that_cannot_measure_says_so_rather_than_passing() {
+        // The SIM backend speaks the identity capabilities today; a measure
+        // function it does not implement must be refused in the journal, not
+        // waved through. (The CYG function vocabulary lands with the SIM
+        // backend's measure implementation.)
+        let plan = plan_from(MEASURE_PLAN_YAML);
+        let mut sink = EventSink::new("R1", "A1");
+        let mut backend = SimBackend {
+            session: bpic_sim::SimCygSession::new(Scenario::Ok),
+            expected_sn: None,
+        };
+        let result = execute(&plan, &mut backend, &mut sink, None).unwrap();
+        assert!(!result.all_passed());
+        assert_eq!(result.outcomes[0].1.tag(), "refused");
+        assert!(
+            result.outcomes[0].1.reason().unwrap().contains("not implemented"),
+            "{:?}",
+            result.outcomes[0].1.reason()
+        );
+        // And it is a refusal, not a DUT failure: the summary stays empty.
+        assert!(result.fail_items.is_empty());
+        assert_eq!(result.summary(), "");
     }
 }

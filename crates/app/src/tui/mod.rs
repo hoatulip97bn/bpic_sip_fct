@@ -106,7 +106,7 @@ pub fn run(args: TuiArgs) -> Result<()> {
         .next()
         .ok_or_else(|| format!("recipe defines no recipe (source: {recipe_desc})"))?;
     let known: Vec<&str> = crate::R1_CAPABILITIES.to_vec();
-    let lint_warnings = lint(&recipe, &known);
+    let lint_warnings = lint(&recipe, &known, crate::R1_FUNCTIONS);
 
     let scenario = crate::scenario_from(&args.scenario)
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;

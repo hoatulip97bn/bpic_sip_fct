@@ -110,7 +110,7 @@ pub fn lint(recipe: &Path) -> bpic_domain::Result<Report> {
     let mut lines = Vec::new();
     let mut bad = 0;
     for r in &recipes {
-        for d in bpic_flow::lint(r, crate::R1_CAPABILITIES) {
+        for d in bpic_flow::lint(r, crate::R1_CAPABILITIES, crate::R1_FUNCTIONS) {
             lines.push(format!("error: {d}"));
             bad += 1;
         }
