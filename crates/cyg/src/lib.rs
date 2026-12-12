@@ -1,14 +1,25 @@
 //! CYG fixture protocol: pure frame codec + identity parsing (plan §1).
-//! Evidence: LuaDriver/Driver/instrument/MCU_p1_delete.lua — request
-//! terminated by CRLF, response ends `_done` + end-string; P1 firmware also
-//! emits `fixture_done`/`calibration_done` markers (cross-check D5), so the
-//! completion set is configurable per profile, not hardcoded.
+//! Wire evidence (decompiled `LuaDriver/Driver/instrument/MCU.lua`,
+//! cross-checked against `MCU_p1_delete.lua` — same contract): requests are
+//! **LF-terminated** — `_MCU.SendReceive` sends `cmd .. SendDetectString`
+//! with `SendDetectString = "\n"` (MCU.lua:20,402); the CRLF variant
+//! `SendReceiveEx` (MCU.lua:411–418, `tt_cmd_EndString = "\r\n"`) has zero
+//! callers in the vendor bundle. Responses echo `cmd\r\n`, carry the body,
+//! and end `_done\r\n` (`DetectString`, MCU.lua:23); `checkResponse` /
+//! `parseResponse` (MCU.lua:428–436) judge on `fixture_done` /
+//! `calibration_done`, so the completion set is configurable per profile,
+//! not hardcoded. The `tt` crate ships the same LF default and the station's
+//! MCU poll (`mcu/poll.rs::probe_link`) has always sent LF. Full audit:
+//! `docs/BPIC_CYG_Wire_Audit_and_Transports.md` (finding F1).
 
 use bpic_domain::identity::FixtureIdentity;
 use bpic_domain::Result;
 
-/// Request terminator. Profile-editable in later revisions; default per spec.
-pub const DEFAULT_REQUEST_END: &[u8] = b"\r\n";
+/// Request terminator: LF, per every vendor production call site
+/// (`SendDetectString = "\n"`). The earlier CRLF default contradicted the
+/// evidence — see the audit (F1); hardware re-verification is on its
+/// checklist (§5).
+pub const DEFAULT_REQUEST_END: &[u8] = b"\n";
 
 #[derive(Debug, Clone)]
 pub struct CompletionProfile {
@@ -127,7 +138,8 @@ impl FrameReader {
         best.map(|(end, _, marker)| (end, marker))
     }
 
-    /// Bytes of a request for `cmd` with the profile terminator.
+    /// Bytes of a request for `cmd` with the wire terminator (LF, per the
+    /// vendor contract — see the module docs).
     pub fn encode_request(cmd: &str) -> Vec<u8> {
         let mut v = cmd.as_bytes().to_vec();
         v.extend_from_slice(DEFAULT_REQUEST_END);
@@ -212,7 +224,9 @@ mod tests {
 
     #[test]
     fn request_encoding_preserves_bytes() {
-        assert_eq!(FrameReader::encode_request("CHIP_ID"), b"CHIP_ID\r\n");
+        // LF terminator: every vendor production call sends `cmd .. "\n"`
+        // (`SendDetectString`, MCU.lua:20,402); the CRLF variant is dead code.
+        assert_eq!(FrameReader::encode_request("CHIP_ID"), b"CHIP_ID\n");
     }
 
     #[test]

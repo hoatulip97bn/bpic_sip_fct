@@ -438,8 +438,9 @@ mod tests {
             .measure(&measure_step(), &call("MCU.selfcheck", None, 500), &mut sink)
             .unwrap();
         assert!(matches!(outcome, StepOutcome::Pass));
-        // The wire command is the vendor's, with the profile terminator.
-        assert_eq!(port.last_write(), "tt_selfcheck_pwr-vol_1\r\n");
+        // The wire command is the vendor's, LF-terminated (audit F1:
+        // `SendDetectString = "\n"`, MCU.lua:20,402).
+        assert_eq!(port.last_write(), "tt_selfcheck_pwr-vol_1\n");
         // The journal: asked, answered, measured — a clean reply is verdict 1.
         assert_eq!(
             tags(&sink),
@@ -490,8 +491,9 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(outcome, StepOutcome::Pass));
-        // One info frame answers every field the plan asks of it.
-        assert_eq!(port.last_write(), "tt_info\r\n");
+        // One info frame answers every field the plan asks of it; the
+        // request is LF-terminated per the vendor contract (audit F1).
+        assert_eq!(port.last_write(), "tt_info\n");
         assert_eq!(sink.events()[2].payload["key"], "MCU.GetInfo");
         assert_eq!(sink.events()[2].payload["value"], "53701101304");
     }

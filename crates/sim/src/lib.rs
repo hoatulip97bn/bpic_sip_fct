@@ -24,6 +24,11 @@ pub enum Scenario {
 }
 
 /// In-memory UART script: request bytes → canned response bytes.
+///
+/// Requests are LF-terminated — the vendor wire contract (`SendDetectString
+/// = "\n"`, MCU.lua:20,402; audit finding F1). Responses keep the CRLF echo
+/// (`cmd\r\n<body>\r\n<marker>`, MCU.lua:435–436): the terminator asymmetry
+/// is the fixture's own, and the sim mirrors it.
 #[derive(Debug)]
 pub struct SimPort {
     script: Vec<(Vec<u8>, Vec<u8>)>,
@@ -36,15 +41,15 @@ impl SimPort {
     pub fn new(scenario: Scenario) -> Self {
         let script = vec![
             (
-                b"FIXTURE_SN\r\n".to_vec(),
+                b"FIXTURE_SN\n".to_vec(),
                 b"ok\r\nSN:SIM-FIX-0001\r\nFW:SIM_20260820\r\n_done".to_vec(),
             ),
             (
-                b"CHIP_ID\r\n".to_vec(),
+                b"CHIP_ID\n".to_vec(),
                 b"ok\r\nPART:339M00624\r\nLOT:L01\r\n_done".to_vec(),
             ),
             (
-                b"CAL_STATUS\r\n".to_vec(),
+                b"CAL_STATUS\n".to_vec(),
                 b"ok\r\nCAL:20260820\r\nCALSN:SIM-FIX-0001\r\n_done".to_vec(),
             ),
             // The CYG measure vocabulary (plan execution audit): the wire
@@ -52,15 +57,15 @@ impl SimPort {
             // family. Scripted here so a measure item runs offline exactly
             // where the vendor's `_MCU.*` drivers would run on the bench.
             (
-                b"tt_selfcheck_pwr-vol_1\r\n".to_vec(),
+                b"tt_selfcheck_pwr-vol_1\n".to_vec(),
                 b"ok\r\nSELFTEST-PASS\r\n_done".to_vec(),
             ),
             (
-                b"MCUCB_SN\r\n".to_vec(),
+                b"MCUCB_SN\n".to_vec(),
                 b"ok\r\nSN:SIM-MCU-0001\r\n_done".to_vec(),
             ),
             (
-                b"MCU_Version\r\n".to_vec(),
+                b"MCU_Version\n".to_vec(),
                 b"ok\r\nVER:SIM_MCU_20260923\r\n_done".to_vec(),
             ),
         ];
@@ -174,7 +179,7 @@ impl SimCygSession {
     /// transport answered fine — so the "is it calibrated" judgement belongs to
     /// the caller (the station gate), not to this method.
     pub fn calibration_status(&mut self) -> Result<String> {
-        let resp = self.exchange(b"CAL_STATUS\r\n")?;
+        let resp = self.exchange(b"CAL_STATUS\n")?;
         let resp = resp
             .into_iter()
             .next()
@@ -187,7 +192,7 @@ impl SimCygSession {
     /// reply is empty or contains "error", 1 otherwise. The station never
     /// invents a self-check result — it reports what the device answered.
     pub fn self_check(&mut self) -> Result<ScriptedValue> {
-        let resp = self.exchange(b"tt_selfcheck_pwr-vol_1\r\n")?;
+        let resp = self.exchange(b"tt_selfcheck_pwr-vol_1\n")?;
         let body = resp
             .into_iter()
             .next()
@@ -209,8 +214,8 @@ impl SimCygSession {
     /// rather than answered with a guess.
     pub fn mcu_info(&mut self, field: &str) -> Result<ScriptedValue> {
         let req: &[u8] = match field {
-            "MCUCB_SN" => b"MCUCB_SN\r\n",
-            "MCU_Version" => b"MCU_Version\r\n",
+            "MCUCB_SN" => b"MCUCB_SN\n",
+            "MCU_Version" => b"MCU_Version\n",
             other => {
                 return Err(format!("sim: MCU info field '{other}' is not scripted").into())
             }
@@ -242,7 +247,7 @@ pub struct ScriptedValue {
 
 impl IdentitySource for SimCygSession {
     fn fixture_identity(&mut self) -> Result<FixtureIdentity> {
-        let resp = self.exchange(b"FIXTURE_SN\r\n")?;
+        let resp = self.exchange(b"FIXTURE_SN\n")?;
         let resp = resp
             .into_iter()
             .next()
@@ -261,7 +266,7 @@ impl IdentitySource for SimCygSession {
     }
 
     fn chip_identity(&mut self) -> Result<ChipIdentity> {
-        let resp = self.exchange(b"CHIP_ID\r\n")?;
+        let resp = self.exchange(b"CHIP_ID\n")?;
         let resp = resp.into_iter().next().ok_or("sim: no completion")?;
         let text = resp.body_str();
         let mut part = None;
@@ -294,7 +299,7 @@ mod tests {
         let id = s.fixture_identity().unwrap();
         assert_eq!(id.serial, "SIM-FIX-0001");
         assert_eq!(id.firmware.as_deref(), Some("SIM_20260820"));
-        assert_eq!(s.port.written[0], b"FIXTURE_SN\r\n");
+        assert_eq!(s.port.written[0], b"FIXTURE_SN\n");
     }
 
     #[test]
@@ -310,7 +315,7 @@ mod tests {
         let mut s = SimCygSession::new(Scenario::Ok);
         let text = s.calibration_status().unwrap();
         assert!(text.contains("CAL:20260820"), "{text}");
-        assert_eq!(s.port.written[0], b"CAL_STATUS\r\n");
+        assert_eq!(s.port.written[0], b"CAL_STATUS\n");
     }
 
     #[test]
@@ -346,7 +351,7 @@ mod tests {
         let r = s.self_check().unwrap();
         assert_eq!(r.value, "1");
         assert!(!r.raw.is_empty());
-        assert_eq!(s.port.written[0], b"tt_selfcheck_pwr-vol_1\r\n");
+        assert_eq!(s.port.written[0], b"tt_selfcheck_pwr-vol_1\n");
     }
 
     #[test]

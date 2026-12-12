@@ -436,7 +436,7 @@ fn live(req: &UartTestRequest, cmds: &[String]) -> Report {
     } else {
         for r in &results {
             lines.push(String::new());
-            lines.push(format!("--- {} + CRLF ---", r.cmd));
+            lines.push(format!("--- {} + LF ---", r.cmd));
             if r.ok {
                 lines.push(format!(
                     "  ok    {} B  {} ms  marker={}",
@@ -631,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn exchange_sends_crlf_and_parses_a_whole_frame() {
+    fn exchange_sends_lf_and_parses_a_whole_frame() {
         let mut port = ScriptedPort::with_chunks(vec![
             b"\r\ntt_brddetect\r\nboard_detect=0\r\nfixture_done" as &[u8],
         ]);
@@ -643,7 +643,8 @@ mod tests {
             Duration::from_millis(500),
         );
         assert!(out.ok, "{:?}", out.error);
-        assert_eq!(port.written[0], b"tt_brddetect\r\n");
+        // LF terminator — the vendor contract (audit F1, MCU.lua:20,402).
+        assert_eq!(port.written[0], b"tt_brddetect\n");
         assert_eq!(out.completion.as_deref(), Some("fixture_done"));
         assert_eq!(
             out.fields,
@@ -683,7 +684,8 @@ mod tests {
         let err = out.error.expect("timeout carries an error");
         assert!(err.contains("timeout"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(2));
-        assert_eq!(port.written[0], b"get_adc_value\r\n");
+        // LF terminator (audit F1) — the request on the wire, bytes exact.
+        assert_eq!(port.written[0], b"get_adc_value\n");
     }
 
     #[test]
